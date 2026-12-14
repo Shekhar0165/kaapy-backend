@@ -4,6 +4,7 @@ import { INestApplication } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { FirebaseService } from '../src/firebase/firebase.service.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { Test } from '@nestjs/testing';
@@ -36,6 +37,7 @@ describe('/customers/:customerId/transactions', () => {
   let customers: Model<CustomerDocument>;
   let transactions: Model<TransactionDocument>;
   let accounts: Model<CustomerAccountDocument>;
+  let shops: Model<Shop>;
   let jwt: JwtService;
 
   beforeAll(async () => {
@@ -49,6 +51,7 @@ describe('/customers/:customerId/transactions', () => {
           { name: Shop.name, schema: ShopSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [CustomerController, TransactionController],
@@ -70,6 +73,7 @@ describe('/customers/:customerId/transactions', () => {
     customers = moduleRef.get(getModelToken(Customer.name));
     transactions = moduleRef.get(getModelToken(Transaction.name));
     accounts = moduleRef.get(getModelToken(CustomerAccount.name));
+    shops = moduleRef.get(getModelToken(Shop.name));
     jwt = moduleRef.get(JwtService);
     // Collections must exist before use inside a transaction; also builds the unique indexes.
     await customers.createCollection();
@@ -424,27 +428,36 @@ describe('/customers/:customerId/transactions', () => {
       await addEntry(b, atB, { type: 'gave', amount: 10000 }).expect(201);
     });
 
-    it("payments are always accepted; an advance is used before credit; another shop's advance doesn't count", async () => {
+    it('payments are always accepted; extra cash goes into the Kaapy wallet, which pays udhaar at any shop before credit', async () => {
       await withApp();
       const a = await newShop();
       const b = await newShop();
       const atA = await newCustomer(a.shopId, { phone: PHONE });
       const atB = await newCustomer(b.shopId, { phone: PHONE });
-      await addEntry(a, atA, { type: 'got', amount: 3000 }).expect(201); // ₹30 advance at A
-      // ₹130 at A: ₹30 from the advance, ₹100 of credit.
+      // Wallet money comes out of each shop's own Kaapy balance.
+      await shops.collection.insertOne({ _id: new Types.ObjectId(a.shopId), gmail: `${a.shopId}@gmail.com`, payoutBalance: 3000 });
+      await shops.collection.insertOne({ _id: new Types.ObjectId(b.shopId), gmail: `${b.shopId}@gmail.com`, payoutBalance: 50000 });
+      await addEntry(a, atA, { type: 'got', amount: 3000 }).expect(201); // ₹30 into the wallet, no advance at A
+      expect(await balanceOf(atA)).toBe(0);
+      // ₹130 at A: ₹30 from the wallet, ₹100 of credit.
       await addEntry(a, atA, { type: 'gave', amount: 13000 }).expect(201);
       expect(await balanceOf(atA)).toBe(10000);
-      await addEntry(b, atB, { type: 'got', amount: 50000 }).expect(201); // advance at B
       await addEntry(a, atA, { type: 'gave', amount: 100 }).expect(422);
+      await addEntry(b, atB, { type: 'got', amount: 50000 }).expect(201); // ₹500 cash at B: into the wallet
+      expect(await balanceOf(atB)).toBe(0);
+      // Now spendable at A too.
+      await addEntry(a, atA, { type: 'gave', amount: 100 }).expect(201);
+      expect(await balanceOf(atA)).toBe(10000);
     });
 
     it('over the limit already (limit lowered): new udhaar refused, but udhaar that only uses an advance is fine', async () => {
       await withApp({ creditLimit: 5000 });
       const shop = await newShop();
       const id = await newCustomer(shop.shopId, { phone: PHONE, balance: 8000 });
+      await shops.collection.insertOne({ _id: new Types.ObjectId(shop.shopId), gmail: `${shop.shopId}@gmail.com`, payoutBalance: 2000 });
       await addEntry(shop, id, { type: 'gave', amount: 100 }).expect(422);
-      await addEntry(shop, id, { type: 'got', amount: 10000 }).expect(201); // -2000: advance
-      await addEntry(shop, id, { type: 'gave', amount: 2000 }).expect(201); // back to 0, no credit used
+      await addEntry(shop, id, { type: 'got', amount: 10000 }).expect(201); // ₹20 extra: into the Kaapy wallet
+      await addEntry(shop, id, { type: 'gave', amount: 2000 }).expect(201); // the wallet pays it, no credit used
     });
 
     it('two shops saving at the same moment cannot pass the limit together', async () => {

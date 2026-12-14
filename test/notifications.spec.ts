@@ -4,6 +4,7 @@ import { INestApplication, Logger } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { FirebaseService } from '../src/firebase/firebase.service.js';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
@@ -220,6 +221,7 @@ describe('customer email on a new entry', () => {
           { name: Shop.name, schema: ShopSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [TransactionController],

@@ -18,6 +18,7 @@ import {
   type PaymentView,
 } from './dto/payments.dto.js';
 import { codedError } from './errors.js';
+import { CreditCycleService } from '../score/credit-cycle.service.js';
 import { RazorpayClient } from './razorpay.client.js';
 import { Payment, PaymentAllocation, PaymentDocument } from './schemas/payment.schema.js';
 
@@ -43,6 +44,7 @@ export class PaymentsService {
     @InjectModel(KaapyDebt.name) private readonly debtModel: Model<KaapyDebtDocument>,
     @InjectConnection() private readonly connection: Connection,
     private readonly razorpay: RazorpayClient,
+    private readonly cycles: CreditCycleService,
   ) {}
 
   async summary(accountId: string): Promise<PaymentSummaryView> {
@@ -146,6 +148,7 @@ export class PaymentsService {
    * verify or webhook finds nothing to change and just reads the result.
    */
   async apply(paymentId: Types.ObjectId, razorpayPaymentId: string): Promise<PaymentDocument> {
+    let paidKhatasOf: string | null = null;
     await this.connection.transaction(async (session) => {
       const now = new Date();
       const payment = await this.paymentModel
@@ -206,6 +209,9 @@ export class PaymentsService {
             )
             .exec();
           if (!updated) continue;
+          // Counts towards their repayment cycle (paid online through Kaapy).
+          await this.cycles.recordRepaid(account.phone, 'online', pay, session);
+          paidKhatasOf = account.phone;
           // The shop sees no change: what is still in its Kaapy wallet stays due until it withdraws.
           await this.customerModel
             .updateOne({ _id: khata._id }, keepShopDueAfterOnlinePayment(pay - toKaapy), { session, updatePipeline: true })
@@ -247,6 +253,8 @@ export class PaymentsService {
       payment.allocation = allocation;
       await payment.save({ session });
     });
+    // Paid everything back at every shop: the repayment cycle ends (score and limit can go up).
+    if (paidKhatasOf) await this.cycles.settle(paidKhatasOf);
     const saved = await this.paymentModel.findById(paymentId).exec();
     return saved!;
   }

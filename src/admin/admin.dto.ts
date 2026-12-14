@@ -1,12 +1,13 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsIn, IsInt, IsMongoId, IsOptional, IsString, Length, Matches, Max, Min } from 'class-validator';
 import { TrimString } from '../common/validation.js';
-import type { CreditDto } from '../credit/credit.js';
+import { CREDIT_LIMIT_CAP_PAISE, type CreditDto } from '../credit/credit.js';
 import { SCORE_BANDS, type ScoreBand } from '../score/score.rules.js';
 import { TransactionType } from '../transaction/schemas/transaction.schema.js';
 
 /** Highest credit limit staff can set: ₹1,00,000. */
-export const MAX_CREDIT_LIMIT_PAISE = 10_000_000;
+/** Admins can set a limit up to the same ₹5,000 cap as everyone else. */
+export const MAX_CREDIT_LIMIT_PAISE = CREDIT_LIMIT_CAP_PAISE;
 
 // ---- Queries and bodies ---------------------------------------------------------------
 

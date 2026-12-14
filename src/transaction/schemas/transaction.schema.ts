@@ -30,6 +30,14 @@ export enum TransactionType {
    * gave" entry; the money went into the shop's Kaapy balance. Balance goes down.
    */
   WALLET_PAID = 'wallet_paid',
+  /**
+   * Right after a "You got" entry, for a customer with the Kaapy app: the cash
+   * beyond what they owed this shop went into their Kaapy wallet (spendable at
+   * any shop) instead of staying here as an advance. Balance goes up, back to
+   * what it was before the advance; the shop kept the cash, so its Kaapy
+   * balance goes down by as much.
+   */
+  TO_WALLET = 'to_wallet',
 }
 
 /**
@@ -164,6 +172,10 @@ export class Transaction {
   /** got entries: taken back from the shop's Kaapy wallet, as Kaapy had already paid that much (paise). */
   @Prop({ type: Number, default: undefined, immutable: true })
   fromShopWallet?: number;
+
+  /** got entries: the extra cash moved into the customer's Kaapy wallet (paise); see TO_WALLET. */
+  @Prop({ type: Number, default: undefined, immutable: true })
+  toWallet?: number;
 
   /** paid_online entries: the online payment that paid this due. */
   @Prop({ type: Types.ObjectId, default: undefined, immutable: true })

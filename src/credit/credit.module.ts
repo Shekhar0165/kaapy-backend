@@ -7,6 +7,7 @@ import { CustomerAppModelsModule } from '../customer-app/customer-app-models.mod
 import { CustomerJwtAuthGuard } from '../customer-app/customer-jwt.guard.js';
 import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js';
 import { FirebaseModule } from '../firebase/firebase.module.js';
+import { CreditCycleModule } from '../score/credit-cycle.module.js';
 import { JwtAuthGuard } from '../shop/jwt-auth.guard.js';
 import { Shop, ShopSchema } from '../shop/schemas/shop.schema.js';
 import { Transaction, TransactionSchema } from '../transaction/schemas/transaction.schema.js';
@@ -23,6 +24,7 @@ import { CashOut, CashOutSchema } from './schemas/cash-out.schema.js';
     ConfigModule,
     SessionModule,
     FirebaseModule,
+    CreditCycleModule,
     CustomerAppModelsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],

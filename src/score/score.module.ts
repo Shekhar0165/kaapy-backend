@@ -10,6 +10,7 @@ import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js
 import { Transaction, TransactionSchema } from '../transaction/schemas/transaction.schema.js';
 import { ScoreEvent, ScoreEventSchema, ScoreStatement, ScoreStatementSchema } from './schemas/score.schema.js';
 import { AdminScoreController, CustomerScoreController } from './score.controller.js';
+import { CreditCycleModule } from './credit-cycle.module.js';
 import { ScoreService } from './score.service.js';
 
 /** Kaapy score: monthly statements, reviews and the score history. */
@@ -18,6 +19,7 @@ import { ScoreService } from './score.service.js';
     ConfigModule,
     SessionModule,
     CustomerAppModelsModule,
+    CreditCycleModule,
     MongooseModule.forFeature([
       { name: Customer.name, schema: CustomerSchema },
       { name: Transaction.name, schema: TransactionSchema },
@@ -32,6 +34,6 @@ import { ScoreService } from './score.service.js';
   ],
   controllers: [CustomerScoreController, AdminScoreController],
   providers: [ScoreService, AdminKeyGuard, CustomerJwtAuthGuard],
-  exports: [ScoreService],
+  exports: [ScoreService, CreditCycleModule],
 })
 export class ScoreModule {}

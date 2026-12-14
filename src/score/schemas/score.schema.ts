@@ -1,7 +1,8 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
 
-export const SCORE_EVENT_TYPES = ['on_time', 'partial', 'late', 'recovered'] as const;
+/** good_cycle: a good repayment cycle (paid back on time); its points are in delta. */
+export const SCORE_EVENT_TYPES = ['on_time', 'partial', 'late', 'recovered', 'good_cycle'] as const;
 export type ScoreEventType = (typeof SCORE_EVENT_TYPES)[number];
 
 export const STATEMENT_OUTCOMES = ['open', 'on_time', 'partial', 'late', 'nothing_due'] as const;

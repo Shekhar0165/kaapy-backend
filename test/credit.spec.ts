@@ -19,6 +19,7 @@ import { CashOut, CashOutDocument, CashOutSchema } from '../src/credit/schemas/c
 import { Withdrawal, WithdrawalSchema } from '../src/payments/schemas/withdrawal.schema.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { CustomerController } from '../src/customer/customer.controller.js';
@@ -73,6 +74,7 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
           { name: Withdrawal.name, schema: WithdrawalSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [
@@ -189,19 +191,20 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
 
       const off = await addEntry(shop.auth, khata.id, 'gave', 2000).expect(422);
       expect(off.body.code).toBe('credit_off');
-      await addEntry(shop.auth, khata.id, 'got', 500).expect(201); // payments always work
+      await shops.updateOne({ _id: shop.shop._id }, { $set: { payoutBalance: 500 } }); // covers the ₹5 for their wallet
+      await addEntry(shop.auth, khata.id, 'got', 500).expect(201); // ₹5 into their Kaapy wallet
       expect((await http().get(`/customers/${khata.id}`).set(shop.auth).expect(200)).body.credit).toMatchObject({
-        available: 0,
+        available: 500,
         status: 'off',
       });
 
       const before = (await http().get('/customer/credit').set(auth).expect(200)).body;
-      expect(before).toMatchObject({ credit: { available: 0, limit: 10000, status: 'off' }, debtTotal: 0, termsAcceptedAt: null });
+      expect(before).toMatchObject({ credit: { available: 500, limit: 10000, status: 'off' }, debtTotal: 0, termsAcceptedAt: null });
       const on = (await http().post('/customer/credit/turn-on').set(auth).expect(200)).body;
-      expect(on.credit).toMatchObject({ status: 'on', available: 10000 });
+      expect(on.credit).toMatchObject({ status: 'on', available: 10500 }); // ₹100 credit + ₹5 wallet
       expect(on.termsAcceptedAt).toEqual(expect.any(String));
 
-      // ₹5 advance is used up first: ₹105 of udhaar fits.
+      // The ₹5 wallet pays first: ₹105 of udhaar fits.
       await addEntry(shop.auth, khata.id, 'gave', 10500).expect(201);
       expect((await addEntry(shop.auth, khata.id, 'gave', 100).expect(422)).body.code).toBe('credit_limit');
     });
@@ -311,9 +314,11 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
       const got = (await addEntry(shop.auth, khata.id, 'got', 4000).expect(201)).body;
       expect(got.transaction).toMatchObject({ fromShopWallet: 4000, type: 'got' });
       expect(await wallet(shop.id)).toBe(12000);
-      // An advance beyond what Kaapy paid is the shop's own: only ₹20 more comes back.
+      // ₹50 more: ₹20 is what Kaapy paid (taken back); the extra ₹30 goes into the customer's
+      // Kaapy wallet, and the shop, which kept that cash, gives ₹30 more back.
       await addEntry(shop.auth, khata.id, 'got', 5000).expect(201);
-      expect(await wallet(shop.id)).toBe(10000);
+      expect(await wallet(shop.id)).toBe(7000);
+      expect(await balanceOf(khata._id)).toBe(0);
       expect((await customers.findById(khata._id).lean())?.kaapyFunded).toBe(0);
     });
 
@@ -351,7 +356,12 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
 
     it('Kaapy pays the shop and records the customer’s repayment; paid in full unblocks them', async () => {
       const { account, auth, khata, shop } = await owing(8000);
+      // Their limit had grown: a cash-out sends it back to ₹100 and cancels the repayment cycle.
+      await accounts.updateOne({ _id: account._id }, { $set: { creditLimit: 50000 } });
       const cashOut = await cashOutService.cashOut(shop.id, khata.id);
+      expect((await accounts.findById(account._id).lean())?.creditLimit).toBe(10000);
+      const cycleModel = app.get(getModelToken('CreditCycle')) as Model<{ status: string; reasons: string[] }>;
+      expect(await cycleModel.findOne({ accountId: account._id }).lean()).toMatchObject({ reasons: ['cash_out'], status: 'cancelled' });
 
       const pending = (await http().get('/admin/cash-outs?status=pending').set(admin).expect(200)).body;
       expect(pending.map((item: { id: string }) => item.id)).toEqual([cashOut.id]);

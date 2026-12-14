@@ -2,6 +2,7 @@ import { Controller, Get, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AdminKeyGuard } from '../credit/admin-key.guard.js';
 import { CurrentCustomerAccountId, CustomerJwtAuthGuard } from '../customer-app/customer-jwt.guard.js';
+import { scoreAndLimitRules } from './limit.rules.js';
 import { ScoreService } from './score.service.js';
 
 @ApiTags('kaapy score')
@@ -24,6 +25,12 @@ export class CustomerScoreController {
 @Controller('admin/scores')
 export class AdminScoreController {
   constructor(private readonly scores: ScoreService) {}
+
+  @Get('rules')
+  @ApiOperation({ summary: 'Every Kaapy score and credit limit rule, live and planned, for the admin panel' })
+  rules() {
+    return scoreAndLimitRules();
+  }
 
   @Post('run')
   @HttpCode(200)

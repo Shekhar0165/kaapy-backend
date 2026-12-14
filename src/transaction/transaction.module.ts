@@ -6,6 +6,7 @@ import { SessionModule } from '../auth/session.module.js';
 import { CustomerAppModelsModule } from '../customer-app/customer-app-models.module.js';
 import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js';
 import { FirebaseModule } from '../firebase/firebase.module.js';
+import { CreditCycleModule } from '../score/credit-cycle.module.js';
 import { RedisModule } from '../redis/redis.module.js';
 import { JwtAuthGuard } from '../shop/jwt-auth.guard.js';
 import { Shop, ShopSchema } from '../shop/schemas/shop.schema.js';
@@ -21,6 +22,7 @@ import { TransactionService } from './transaction.service.js';
     RedisModule,
     SessionModule,
     FirebaseModule,
+    CreditCycleModule,
     CustomerAppModelsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],

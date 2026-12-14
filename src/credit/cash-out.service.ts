@@ -12,6 +12,7 @@ import { isValidObjectId, Model, Types, type ClientSession } from 'mongoose';
 import { CustomerAccount, CustomerAccountDocument } from '../customer-app/schemas/customer-account.schema.js';
 import { DeviceToken, DeviceTokenDocument } from '../customer-app/schemas/device-token.schema.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
+import { CreditCycleService } from '../score/credit-cycle.service.js';
 import { FirebaseService } from '../firebase/firebase.service.js';
 import { Shop, ShopDocument } from '../shop/schemas/shop.schema.js';
 import { Transaction, TransactionDocument, TransactionType } from '../transaction/schemas/transaction.schema.js';
@@ -57,6 +58,7 @@ export class CashOutService {
     @InjectModel(Transaction.name) private readonly transactionModel: Model<TransactionDocument>,
     @InjectConnection() private readonly connection: Connection,
     private readonly firebase: FirebaseService,
+    private readonly cycles: CreditCycleService,
   ) {}
 
   // ---- Shop: payout details -------------------------------------------------------
@@ -165,6 +167,8 @@ export class CashOutService {
       await this.accountModel
         .updateOne({ _id: account._id, creditBlockedAt: null }, { $set: { creditBlockedAt: now } }, { session })
         .exec();
+      // They didn't pay: their repayment cycle is cancelled and their limit goes back to the start.
+      await this.cycles.onCashOut(account._id, session);
     });
 
     const cashOut = created!;

@@ -6,6 +6,7 @@ import { SessionModule } from '../auth/session.module.js';
 import { AdminKeyGuard } from '../credit/admin-key.guard.js';
 import { CashOut, CashOutSchema } from '../credit/schemas/cash-out.schema.js';
 import { CustomerAppModelsModule } from '../customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../customer-app/customer-jwt.guard.js';
 import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js';
 import { JwtAuthGuard } from '../shop/jwt-auth.guard.js';
@@ -40,6 +41,7 @@ const models = MongooseModule.forFeature([
     ConfigModule,
     SessionModule,
     CustomerAppModelsModule,
+    CreditCycleModule,
     models,
     JwtModule.registerAsync({
       imports: [ConfigModule],

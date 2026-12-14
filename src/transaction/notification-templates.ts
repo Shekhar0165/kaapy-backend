@@ -19,6 +19,8 @@ export interface MessageTemplates {
   due: string;
   advance: string;
   settled: string;
+  /** got, customer with the app: the extra cash went into their Kaapy wallet. */
+  toWallet: string;
   /** Email subject for the customer email. */
   emailSubject: string;
 }
@@ -31,6 +33,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'Total due: {balance}.',
     advance: 'Advance: {balance}.',
     settled: 'No dues.',
+    toWallet: '{amount} added to your Kaapy wallet.',
     emailSubject: '{shop}: khata update',
   },
   hi: {
@@ -40,6 +43,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'कुल बाकी: {balance}।',
     advance: 'एडवांस: {balance}।',
     settled: 'कोई बाकी नहीं।',
+    toWallet: '{amount} आपके Kaapy वॉलेट में जोड़े गए।',
     emailSubject: '{shop}: खाते का हिसाब',
   },
   mr: {
@@ -49,6 +53,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'एकूण बाकी: {balance}.',
     advance: 'ॲडव्हान्स: {balance}.',
     settled: 'काहीही बाकी नाही.',
+    toWallet: '{amount} तुमच्या Kaapy वॉलेटमध्ये जमा झाले.',
     emailSubject: '{shop}: खात्याचा हिशोब',
   },
   gu: {
@@ -58,6 +63,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'કુલ બાકી: {balance}.',
     advance: 'એડવાન્સ: {balance}.',
     settled: 'કંઈ બાકી નથી.',
+    toWallet: '{amount} તમારા Kaapy વૉલેટમાં ઉમેરાયા.',
     emailSubject: '{shop}: ખાતાનો હિસાબ',
   },
   bn: {
@@ -67,6 +73,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'মোট বাকি: {balance}।',
     advance: 'অ্যাডভান্স: {balance}।',
     settled: 'কোনো বাকি নেই।',
+    toWallet: '{amount} আপনার Kaapy ওয়ালেটে যোগ হয়েছে।',
     emailSubject: '{shop}: খাতার হিসাব',
   },
   ta: {
@@ -76,6 +83,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'மொத்த பாக்கி: {balance}.',
     advance: 'அட்வான்ஸ்: {balance}.',
     settled: 'பாக்கி எதுவும் இல்லை.',
+    toWallet: '{amount} உங்கள் Kaapy வாலெட்டில் சேர்க்கப்பட்டது.',
     emailSubject: '{shop}: கணக்கு விவரம்',
   },
   te: {
@@ -85,6 +93,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'మొత్తం బాకీ: {balance}.',
     advance: 'అడ్వాన్స్: {balance}.',
     settled: 'బాకీ ఏమీ లేదు.',
+    toWallet: '{amount} మీ Kaapy వాలెట్‌లో జమ అయ్యాయి.',
     emailSubject: '{shop}: ఖాతా వివరాలు',
   },
   kn: {
@@ -94,6 +103,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'ಒಟ್ಟು ಬಾಕಿ: {balance}.',
     advance: 'ಅಡ್ವಾನ್ಸ್: {balance}.',
     settled: 'ಯಾವುದೇ ಬಾಕಿ ಇಲ್ಲ.',
+    toWallet: '{amount} ನಿಮ್ಮ Kaapy ವಾಲೆಟ್‌ಗೆ ಸೇರಿಸಲಾಗಿದೆ.',
     emailSubject: '{shop}: ಖಾತೆ ವಿವರ',
   },
   ml: {
@@ -103,6 +113,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'ആകെ ബാക്കി: {balance}.',
     advance: 'അഡ്വാൻസ്: {balance}.',
     settled: 'ബാക്കി ഒന്നുമില്ല.',
+    toWallet: '{amount} നിങ്ങളുടെ Kaapy വാലറ്റിൽ ചേർത്തു.',
     emailSubject: '{shop}: കണക്ക് വിവരം',
   },
   pa: {
@@ -112,6 +123,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'ਕੁੱਲ ਬਾਕੀ: {balance}।',
     advance: 'ਐਡਵਾਂਸ: {balance}।',
     settled: 'ਕੋਈ ਬਾਕੀ ਨਹੀਂ।',
+    toWallet: '{amount} ਤੁਹਾਡੇ Kaapy ਵਾਲਿਟ ਵਿੱਚ ਜੋੜੇ ਗਏ।',
     emailSubject: '{shop}: ਖਾਤੇ ਦਾ ਹਿਸਾਬ',
   },
   or: {
@@ -121,6 +133,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'ମୋଟ ବାକି: {balance}।',
     advance: 'ଆଡଭାନ୍ସ: {balance}।',
     settled: 'କିଛି ବାକି ନାହିଁ।',
+    toWallet: '{amount} ଆପଣଙ୍କ Kaapy ୱାଲେଟରେ ଯୋଡ଼ାଗଲା।',
     emailSubject: '{shop}: ଖାତା ହିସାବ',
   },
   as: {
@@ -130,6 +143,7 @@ export const MESSAGE_TEMPLATES: Record<LanguageCode, MessageTemplates> = {
     due: 'মুঠ বাকী: {balance}।',
     advance: 'এডভান্স: {balance}।',
     settled: 'একো বাকী নাই।',
+    toWallet: '{amount} আপোনাৰ Kaapy ৱালেটত যোগ কৰা হ\'ল।',
     emailSubject: '{shop}: খাতাৰ হিচাপ',
   },
 };

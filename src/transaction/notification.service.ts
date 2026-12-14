@@ -188,6 +188,7 @@ export class NotificationService implements OnModuleInit, OnModuleDestroy {
       amount: entry.amount,
       balanceAfter: entry.balanceAfter,
       createdAt: entry.createdAt,
+      toWallet: entry.toWallet,
       includeNote: entry.notification?.includeNote ?? true,
       language: lang,
       note: entry.note,
@@ -201,7 +202,8 @@ export class NotificationService implements OnModuleInit, OnModuleDestroy {
       notification = await this.customerNotificationModel.create({
         accountId,
         amount: entry.amount,
-        balanceAfter: entry.balanceAfter,
+        // What they see after the extra cash went into their Kaapy wallet.
+        balanceAfter: entry.balanceAfter + (entry.toWallet ?? 0),
         body,
         createdAt: entry.createdAt,
         khataId: entry.customerId,
@@ -294,6 +296,7 @@ export class NotificationService implements OnModuleInit, OnModuleDestroy {
       amount: entry.amount,
       balanceAfter: entry.balanceAfter,
       createdAt: entry.createdAt,
+      toWallet: entry.toWallet,
       includeNote: entry.notification?.includeNote ?? true,
       language,
       note: entry.note,

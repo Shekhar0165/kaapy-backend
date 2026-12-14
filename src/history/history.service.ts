@@ -26,6 +26,7 @@ const CUSTOMER_ENTRY_TYPES = [
   TransactionType.INTEREST,
   TransactionType.WALLET_PAID,
   TransactionType.KAAPY_PAID,
+  TransactionType.TO_WALLET,
 ];
 
 type Cursor = { at: Date; id: Types.ObjectId };

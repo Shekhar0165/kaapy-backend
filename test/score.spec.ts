@@ -13,12 +13,14 @@ import { createValidationPipe } from '../src/common/validation.js';
 import { AdminKeyGuard } from '../src/credit/admin-key.guard.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { Customer, CustomerDocument, CustomerSchema } from '../src/customer/schemas/customer.schema.js';
 import { RedisService } from '../src/redis/redis.service.js';
 import { ScoreEvent, ScoreEventDocument, ScoreEventSchema, ScoreStatement, ScoreStatementDocument, ScoreStatementSchema } from '../src/score/schemas/score.schema.js';
 import { AdminScoreController, CustomerScoreController } from '../src/score/score.controller.js';
+import { LIMIT_CAP_PAISE, LIMIT_STEPS, limitAfterBill, scoreCapLimit, stepsDown } from '../src/score/limit.rules.js';
 import { bandOf, pointsBack, reviewStatement } from '../src/score/score.rules.js';
 import { ScoreService } from '../src/score/score.service.js';
 import { Transaction, TransactionDocument, TransactionSchema, TransactionType } from '../src/transaction/schemas/transaction.schema.js';
@@ -32,7 +34,8 @@ const ist = (day: string, time = '00:00') => new Date(`${day}T${time}:00+05:30`)
 describe('Kaapy score rules', () => {
   it('reviews a statement', () => {
     expect(reviewStatement(0, 0, 0)).toEqual({ outcome: 'nothing_due' });
-    expect(reviewStatement(10000, 10000, 0)).toEqual({ delta: 3, outcome: 'on_time' });
+    // Paid in full: no points from the bill itself (good repayment cycles give them).
+    expect(reviewStatement(10000, 10000, 0)).toEqual({ delta: 0, outcome: 'on_time' });
     expect(reviewStatement(10000, 0, 0)).toEqual({ delta: -10, lateMonths: 1, outcome: 'late', remaining: 10000 });
     expect(reviewStatement(10000, 5000, 0)).toEqual({ delta: -5, lateMonths: 1, outcome: 'partial', remaining: 5000 });
     expect((reviewStatement(10000, 0, 1) as { delta: number }).delta).toBe(-15);
@@ -43,6 +46,38 @@ describe('Kaapy score rules', () => {
     expect([100, 85, 84, 70, 69, 50, 49, 0].map(bandOf)).toEqual(['excellent', 'excellent', 'good', 'good', 'fair', 'fair', 'poor', 'poor']);
     expect(pointsBack(25, 2)).toBe(21);
     expect(pointsBack(5, 3)).toBe(0);
+  });
+
+  it('limit after a monthly bill: freeze, down 1 or 2 steps, back to ₹100; never above what the score allows', () => {
+    expect(stepsDown(50000, 1)).toBe(25000);
+    expect(stepsDown(50000, 2)).toBe(10000);
+    expect(stepsDown(70000, 1)).toBe(50000); // an admin's limit between steps
+    expect(stepsDown(10000, 2)).toBe(10000);
+    expect([0, 76, 80, 91, 92, 100].map(scoreCapLimit)).toEqual([10000, 25000, 100000, 350000, 500000, 500000]);
+    const bill = (outcome: 'partial' | 'late' | 'on_time', lateMonths: number, score = 80) =>
+      limitAfterBill({ lateMonths, limit: 100000, outcome, score });
+    expect(bill('partial', 1)).toEqual({ freezeCycles: 2, limit: 100000, reason: 'partial_bill' });
+    expect(bill('late', 1)).toEqual({ freezeCycles: 0, limit: 50000, reason: 'late_bill' });
+    expect(bill('late', 2)).toEqual({ freezeCycles: 0, limit: 25000, reason: 'late_bill_twice' });
+    expect(bill('late', 3)).toEqual({ freezeCycles: 0, limit: 10000, reason: 'overdue_60_days' });
+    expect(bill('partial', 3)).toEqual({ freezeCycles: 0, limit: 10000, reason: 'overdue_60_days' });
+    expect(bill('late', 1, 60)).toEqual({ freezeCycles: 0, limit: 10000, reason: 'late_bill' }); // the score caps it lower
+    expect(bill('on_time', 0, 70)).toEqual({ freezeCycles: 0, limit: 10000, reason: 'score_below_step' });
+    expect(bill('on_time', 0, 85)).toEqual({ freezeCycles: 0, limit: 100000, reason: null });
+  });
+
+  it('limit ladder: starts at ₹100, ends at the ₹5,000 cap, every step harder than the last', () => {
+    expect(LIMIT_STEPS[0].limit).toBe(10_000);
+    expect(LIMIT_STEPS[LIMIT_STEPS.length - 1].limit).toBe(LIMIT_CAP_PAISE);
+    expect(LIMIT_CAP_PAISE).toBe(500_000);
+    for (let i = 1; i < LIMIT_STEPS.length; i += 1) {
+      const [before, step] = [LIMIT_STEPS[i - 1], LIMIT_STEPS[i]];
+      expect(step.limit).toBeGreaterThan(before.limit);
+      expect(step.minScore).toBeGreaterThan(before.minScore);
+      expect(step.minCycles).toBeGreaterThan(before.minCycles);
+      expect(step.minAccountAgeDays).toBeGreaterThan(before.minAccountAgeDays);
+      expect(step.minScore).toBeLessThanOrEqual(100);
+    }
   });
 });
 
@@ -71,6 +106,7 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
           { name: ScoreEvent.name, schema: ScoreEventSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [CustomerScoreController, AdminScoreController],
@@ -151,7 +187,7 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
 
   const scoreOf = async (id: string) => (await accounts.findById(id).lean())!.score;
 
-  it('pays the statement (with interest) in full by the next 1st: +3', async () => {
+  it('pays the statement (with interest) in full by the next 1st: on time, no penalty (points come per good cycle)', async () => {
     const ravi = await newCustomer();
     await ravi.entry(TransactionType.GAVE, 10000, ist('2025-10-15'));
     await ravi.entry(TransactionType.INTEREST, 200, ist('2025-11-01', '00:05'), { interestPeriod: '2025-11', kaapyShare: 100, shopShare: 100 });
@@ -168,9 +204,10 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
     await ravi.entry(TransactionType.PAID_ONLINE, 6200, ist('2025-11-25'));
     const dec = await firstOfMonth('2025-12-01');
     expect(dec).toMatchObject({ reviewed: 1, statements: 1 });
-    expect(await scoreOf(ravi.id)).toBe(78);
+    expect(await scoreOf(ravi.id)).toBe(75);
+    expect(await statements.findOne({ period: '2025-11' }).lean()).toMatchObject({ outcome: 'on_time', paid: 10200 });
     const view = (await http().get('/customer/score').set(ravi.auth).expect(200)).body;
-    expect(view.events).toEqual([expect.objectContaining({ delta: 3, due: 10200, paid: 10200, period: '2025-11', scoreAfter: 78, type: 'on_time' })]);
+    expect(view.events).toEqual([]);
     expect(view.current).toMatchObject({ due: 0, period: '2025-12' });
 
     // Runs once a month, even if asked again.
@@ -205,9 +242,36 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
     expect((await http().get('/customer/score').set(ravi.auth).expect(200)).body.score).toBe(71);
     expect(await events.countDocuments({ type: 'recovered' })).toBe(1);
 
-    // Its January statement was paid during January too: on time next 1st, the late mark starts fading.
+    // Its January statement was paid during January too: on time next 1st, no penalty.
     await firstOfMonth('2026-02-01');
-    expect(await scoreOf(ravi.id)).toBe(74);
+    expect(await scoreOf(ravi.id)).toBe(71);
+  });
+
+  it('an unpaid bill lowers the limit a step (and never above what the new score allows)', async () => {
+    const limitEvents = app.get(getModelToken('LimitEvent')) as Model<{ reason: string; before: number; after: number; period: string }>;
+    const ravi = await newCustomer();
+    await accounts.updateOne({ _id: ravi.account._id }, { $set: { creditLimit: 50000, score: 90 } });
+    const meena = await newCustomer();
+    await accounts.updateOne({ _id: meena.account._id }, { $set: { creditLimit: 50000, score: 80 } });
+    await ravi.entry(TransactionType.GAVE, 10000, ist('2025-10-15'));
+    await meena.entry(TransactionType.GAVE, 10000, ist('2025-10-15'));
+    await firstOfMonth('2025-11-01');
+    await firstOfMonth('2025-12-01'); // nothing paid: −10, down one step
+
+    expect(await accounts.findById(ravi.account._id).lean()).toMatchObject({ creditLimit: 25000, score: 80 });
+    expect(await limitEvents.findOne({ before: 50000, after: 25000 }).lean()).toMatchObject({ period: '2025-11', reason: 'late_bill' });
+    // 80 → 70: ₹250 needs 76, so the score takes it to the start.
+    expect(await accounts.findById(meena.account._id).lean()).toMatchObject({ creditLimit: 10000, score: 70 });
+  });
+
+  it('a partly paid bill keeps the limit but freezes the next two steps up', async () => {
+    const ravi = await newCustomer();
+    await accounts.updateOne({ _id: ravi.account._id }, { $set: { creditLimit: 50000, score: 90 } });
+    await ravi.entry(TransactionType.GAVE, 10000, ist('2025-10-15'));
+    await firstOfMonth('2025-11-01');
+    await ravi.entry(TransactionType.GOT, 6000, ist('2025-11-20'));
+    await firstOfMonth('2025-12-01');
+    expect(await accounts.findById(ravi.account._id).lean()).toMatchObject({ creditLimit: 50000, limitFreezeCycles: 2, score: 85 });
   });
 
   it('paying at least half costs half; the hourly sweep recovers without anyone looking', async () => {
@@ -240,10 +304,11 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
     expect(await statements.findOne().lean()).toMatchObject({ due: 5000, kaapyDue: 5000, shopsDue: 0 });
     await debts.updateOne({}, { $push: { events: { amount: 5000, at: ist('2025-11-15'), outstandingAfter: 0, reference: 'razorpay:x', type: 'repayment' } } });
     await firstOfMonth('2025-12-01');
-    expect(await scoreOf(ravi.id)).toBe(78);
+    expect(await scoreOf(ravi.id)).toBe(75);
+    expect(await statements.findOne({ period: '2025-11' }).lean()).toMatchObject({ outcome: 'on_time', paid: 5000 });
   });
 
-  it('waits for the month’s interest; nothing owed means no change; never above 100', async () => {
+  it('waits for the month’s interest; nothing owed means no change', async () => {
     const ravi = await newCustomer();
     expect(await scores.runDue(ist('2025-11-01', '06:00'))).toMatchObject({ statements: 0 });
     await firstOfMonth('2025-11-01');
@@ -251,14 +316,6 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
     expect(await scoreOf(ravi.id)).toBe(75);
     expect(await events.countDocuments()).toBe(0);
     expect(await statements.findOne({ period: '2025-11' }).lean()).toMatchObject({ outcome: 'nothing_due' });
-
-    await accounts.updateOne({ _id: ravi.id }, { $set: { score: 99 } });
-    await ravi.entry(TransactionType.GAVE, 1000, ist('2025-12-10'));
-    await firstOfMonth('2026-01-01');
-    await ravi.entry(TransactionType.GOT, 1000, ist('2026-01-10'));
-    await firstOfMonth('2026-02-01');
-    expect(await scoreOf(ravi.id)).toBe(100);
-    expect((await events.findOne({ type: 'on_time' }).lean())?.delta).toBe(1);
   });
 
   it('admin can run the review on demand', async () => {
@@ -267,5 +324,16 @@ describe('Kaapy score: monthly statements, reviews, recovery', () => {
     await http().post('/admin/scores/run').expect(401);
     const run = (await http().post('/admin/scores/run').set('x-admin-key', ADMIN_KEY).expect(200)).body;
     expect(run).toEqual({ period: expect.stringMatching(/^\d{4}-\d{2}$/), recovered: 0, reviewed: 0, statements: 0 });
+  });
+
+  it('admin sees every score and limit rule', async () => {
+    await http().get('/admin/scores/rules').expect(401);
+    const rules = (await http().get('/admin/scores/rules').set('x-admin-key', ADMIN_KEY).expect(200)).body;
+    expect(rules.score).toMatchObject({ max: 100, start: 75, status: 'live' });
+    expect(rules.monthlyReview).toMatchObject({ latePenalties: [10, 15, 20], onTimePoints: 0, status: 'live' });
+    expect(rules.limit.cap).toMatchObject({ status: 'live', value: 500_000 });
+    expect(rules.steps.items.map((step: { limit: number }) => step.limit)).toEqual([10_000, 25_000, 50_000, 100_000, 200_000, 350_000, 500_000]);
+    expect(rules.goodCycle).toMatchObject({ minHoldHours: 24, minUsePercent: 50, repayWithinDays: 30, status: 'live' });
+    expect(rules.decreases.items).toHaveLength(7);
   });
 });

@@ -5,11 +5,12 @@ import { SessionService } from '../auth/session.service.js';
 import type { AdminPaymentQueryDto } from '../payments/dto/payments.dto.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { BAND_RANGES, bandOf, SCORE_START } from '../score/score.rules.js';
+import { CreditCycleService } from '../score/credit-cycle.service.js';
 import { ScoreService } from '../score/score.service.js';
 import { Payment, PaymentDocument } from '../payments/schemas/payment.schema.js';
 import { Withdrawal, WithdrawalDocument } from '../payments/schemas/withdrawal.schema.js';
 import { WithdrawalsService } from '../payments/withdrawals.service.js';
-import { creditOf } from '../credit/credit.js';
+import { creditLimitOf, creditOf } from '../credit/credit.js';
 import { CashOut, CashOutDocument } from '../credit/schemas/cash-out.schema.js';
 import { KaapyDebt, KaapyDebtDocument } from '../credit/schemas/kaapy-debt.schema.js';
 import {
@@ -86,6 +87,7 @@ export class AdminService {
     private readonly payments: PaymentsService,
     private readonly withdrawals: WithdrawalsService,
     private readonly scores: ScoreService,
+    private readonly cycles: CreditCycleService,
   ) {}
 
   // ---- Overview ---------------------------------------------------------------------------
@@ -494,10 +496,14 @@ export class AdminService {
           .limit(50)
           .exec()
       : [];
-    const score = await this.scores.view(account.id as string, { events: 200, statements: 24 });
+    const [score, cycles] = await Promise.all([
+      this.scores.view(account.id as string, { events: 200, statements: 24 }),
+      this.cycles.adminCycles(account._id),
+    ]);
     return {
       customer,
       score,
+      cycles,
       payments: payments.map((payment) => this.payments.toView(payment)),
       debts: debts.map((debt) => ({
         accountId: account.id as string,
@@ -524,8 +530,11 @@ export class AdminService {
 
   async setCreditLimit(id: string, limit: number): Promise<AdminCustomer> {
     const account = await this.findAccount(id);
+    const before = creditLimitOf(account);
     account.creditLimit = limit;
     await account.save();
+    // Recorded in their limit history; automatic rules continue from this limit.
+    await this.cycles.recordAdminChange(account._id, before, limit, account.score ?? SCORE_START);
     return (await this.toCustomers([account]))[0];
   }
 

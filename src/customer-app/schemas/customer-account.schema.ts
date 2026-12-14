@@ -100,6 +100,13 @@ export class CustomerAccount {
   creditLimit?: number;
 
   /**
+   * After a partly paid monthly bill: the next this-many good repayment
+   * cycles give score points but no limit step up (see score/limit.rules.ts).
+   */
+  @Prop({ type: Number, min: 0, default: 0 })
+  limitFreezeCycles?: number;
+
+  /**
    * Bumped inside every "You gave" transaction for this customer, so two
    * shops saving at the same moment conflict and run one after the other:
    * the limit can't be passed by saving in parallel.

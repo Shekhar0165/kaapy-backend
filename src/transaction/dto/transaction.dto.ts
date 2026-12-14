@@ -122,6 +122,9 @@ export class TransactionResponseDto {
   @ApiPropertyOptional({ example: 6000, description: "Taken back from the shop's Kaapy wallet: cash collected for what Kaapy had paid (paise)" })
   fromShopWallet?: number;
 
+  @ApiPropertyOptional({ example: 10000, description: "Got entries: cash beyond what was owed, moved into the customer's Kaapy wallet (paise)" })
+  toWallet?: number;
+
   @ApiPropertyOptional({ example: '2027-01', description: "Interest entries: the month charged (India calendar)" })
   interestPeriod?: string;
 

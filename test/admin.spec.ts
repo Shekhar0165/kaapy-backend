@@ -29,6 +29,7 @@ import { ScoreEvent, ScoreEventSchema, ScoreStatement, ScoreStatementSchema } fr
 import { ScoreService } from '../src/score/score.service.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { Customer, CustomerDocument, CustomerSchema } from '../src/customer/schemas/customer.schema.js';
@@ -74,6 +75,7 @@ describe('Kaapy admin panel API', () => {
           { name: ScoreEvent.name, schema: ScoreEventSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [AdminController, AdminCreditController, CustomerCreditController, ShopWithdrawalsController],

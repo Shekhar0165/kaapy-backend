@@ -22,6 +22,7 @@ import { creditLimitOf, creditStatusOf, creditUsed } from '../credit/credit.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import { languageOf, settingsOf, Shop, ShopDocument } from '../shop/schemas/shop.schema.js';
 import { resolveMessageLanguage } from './notification-message.js';
+import { CreditCycleService } from '../score/credit-cycle.service.js';
 import { NotificationService } from './notification.service.js';
 import {
   CreateTransactionDto,
@@ -69,6 +70,7 @@ export class TransactionService {
     @InjectModel(CustomerAccount.name) private readonly accountModel: Model<CustomerAccountDocument>,
     @InjectConnection() private readonly connection: Connection,
     private readonly notificationService: NotificationService,
+    private readonly cycles: CreditCycleService,
   ) {}
 
   /**
@@ -171,7 +173,7 @@ export class TransactionService {
     // Message settings are read here, on the server, when the entry is saved.
     const shopDoc = await this.shopModel.findById(shop).select('language settings').lean().exec();
     const settings = settingsOf(shopDoc);
-    let saved: { entry: TransactionDocument; balance: number } | undefined;
+    let saved: { entry: TransactionDocument; balance: number; phone: string; repaid: boolean } | undefined;
 
     try {
       await this.connection.transaction(async (session) => {
@@ -190,6 +192,7 @@ export class TransactionService {
         let walletPaid = 0;
         let toShopWallet = 0;
         let fromShopWallet = 0;
+        let toWallet = 0;
         if (dto.type === TransactionType.GAVE) {
           const account = await this.lockAccount(updated.phone, session);
           hasApp = account !== null;
@@ -210,12 +213,31 @@ export class TransactionService {
               await this.customerModel
                 .updateOne({ _id: customer }, { $inc: { kaapyFunded: toShopWallet, shopUnsettled: toShopWallet } }, { session })
                 .exec();
+              // Kaapy credit used: opens or grows their repayment cycle (wallet-paid udhaar doesn't count).
+              await this.cycles.recordUse(account, updated.phone, shop, toShopWallet, session);
             } else {
               toShopWallet = 0;
             }
           }
         } else {
-          hasApp = (await this.accountModel.exists({ phone: updated.phone }).session(session).exec()) !== null;
+          const accountId = (await this.accountModel.exists({ phone: updated.phone }).session(session).exec())?._id;
+          hasApp = accountId !== undefined;
+          if (accountId) {
+            // Cash beyond what they owed here goes into their Kaapy wallet (any shop), not an advance at this shop.
+            // The shop kept that cash: its Kaapy balance pays for it (checked below, after any cash-back to Kaapy).
+            toWallet = Math.max(0, -updated.balance) - Math.max(0, -(updated.balance + dto.amount));
+            if (toWallet > 0) {
+              await this.accountModel.updateOne({ _id: accountId }, { $inc: { walletBalance: toWallet } }, { session }).exec();
+              const khata = await this.customerModel
+                .findOneAndUpdate({ _id: customer }, { $inc: { balance: toWallet } }, { returnDocument: 'after', session })
+                .exec();
+              finalBalance = khata!.balance;
+            } else {
+              toWallet = 0;
+            }
+            // What this cash paid of what they owed counts towards their repayment cycle.
+            await this.cycles.recordRepaid(updated.phone, 'cash', Math.min(dto.amount, Math.max(updated.balance + dto.amount, 0)), session);
+          }
           // Cash for what Kaapy already paid the shop: the shop keeps the cash, Kaapy takes as much back from its wallet.
           fromShopWallet = Math.min(dto.amount, updated.kaapyFunded ?? 0);
           if (fromShopWallet > 0) {
@@ -248,6 +270,29 @@ export class TransactionService {
               )
               .exec();
           }
+          if (toWallet > 0) {
+            // Money goes into a customer's Kaapy wallet only as far as the shop's own Kaapy balance covers it
+            // (else a shop could create wallet money from nothing). Paying off what they owe always works.
+            const paid = await this.shopModel
+              .updateOne({ _id: shop, payoutBalance: { $gte: toWallet } }, { $inc: { payoutBalance: -toWallet } }, { session })
+              .exec();
+            if (paid.modifiedCount !== 1) {
+              const left = (await this.shopModel.findById(shop).select('payoutBalance').session(session).lean().exec())?.payoutBalance ?? 0;
+              const available = Math.max(0, left);
+              // The most cash this entry can take now: what they owed here plus what the shop's balance covers.
+              const max = Math.max(0, updated.balance + dto.amount) + available;
+              throw new HttpException(
+                {
+                  available,
+                  code: 'shop_balance_low',
+                  max,
+                  message: `Your Kaapy balance covers only ${available / 100} rupees for this customer's Kaapy wallet`,
+                  statusCode: HttpStatus.UNPROCESSABLE_ENTITY,
+                },
+                HttpStatus.UNPROCESSABLE_ENTITY,
+              );
+            }
+          }
         }
 
         // Customers are told in the Kaapy app (if they signed in with this
@@ -277,10 +322,28 @@ export class TransactionService {
               notification,
               ...(toShopWallet > 0 ? { toShopWallet } : {}),
               ...(fromShopWallet > 0 ? { fromShopWallet } : {}),
+              ...(toWallet > 0 ? { toWallet } : {}),
             },
           ],
           { session },
         );
+        if (toWallet > 0) {
+          await this.transactionModel.create(
+            [
+              {
+                amount: toWallet,
+                balanceAfter: finalBalance,
+                clientRequestId: `to-wallet:${dto.clientRequestId}`,
+                createdAt: now,
+                customerId: customer,
+                notification: { status: 'skipped' },
+                shopId: shop,
+                type: TransactionType.TO_WALLET,
+              },
+            ],
+            { session },
+          );
+        }
         if (walletPaid > 0) {
           await this.transactionModel.create(
             [
@@ -298,7 +361,7 @@ export class TransactionService {
             { session },
           );
         }
-        saved = { entry, balance: finalBalance };
+        saved = { entry, balance: finalBalance, phone: updated.phone, repaid: dto.type === TransactionType.GOT && hasApp };
       });
     } catch (error) {
       // The same request raced itself (double tap): the other copy won. Its
@@ -311,6 +374,8 @@ export class TransactionService {
     }
 
     if (!saved) throw new Error('Transaction finished without saving');
+    // Paid everything back at every shop: the repayment cycle ends (score and limit can go up).
+    if (saved.repaid) await this.cycles.settle(saved.phone);
     if (saved.entry.notification?.status === 'pending') {
       // In the background: saving never waits for the push or email. Only a
       // newly created entry gets here, so a retried request never notifies twice.
@@ -413,6 +478,7 @@ export class TransactionService {
         : {}),
       ...(doc.toShopWallet ? { toShopWallet: doc.toShopWallet } : {}),
       ...(doc.fromShopWallet ? { fromShopWallet: doc.fromShopWallet } : {}),
+      ...(doc.toWallet ? { toWallet: doc.toWallet } : {}),
     };
   }
 }

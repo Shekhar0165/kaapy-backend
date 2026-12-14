@@ -14,6 +14,9 @@ import type { CustomerDocument } from '../customer/schemas/customer.schema.js';
  */
 export const STARTING_CREDIT_PAISE = 10_000;
 
+/** Nobody's limit goes above ₹5,000, automatically or set by an admin (see score/limit.rules.ts). */
+export const CREDIT_LIMIT_CAP_PAISE = 500_000;
+
 /** off: not turned on yet (terms not accepted); on: usable; blocked: owes Kaapy after a cash-out. */
 export const CREDIT_STATUSES = ['off', 'on', 'blocked'] as const;
 export type CreditStatus = (typeof CREDIT_STATUSES)[number];
@@ -67,7 +70,7 @@ export function splitInterest(interest: number): { shopShare: number; kaapyShare
 }
 
 export function creditLimitOf(account: CreditAccount): number {
-  return typeof account.creditLimit === 'number' ? account.creditLimit : STARTING_CREDIT_PAISE;
+  return Math.min(typeof account.creditLimit === 'number' ? account.creditLimit : STARTING_CREDIT_PAISE, CREDIT_LIMIT_CAP_PAISE);
 }
 
 /**

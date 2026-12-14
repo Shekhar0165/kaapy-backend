@@ -3,8 +3,12 @@
 export const SCORE_START = 75;
 export const SCORE_MAX = 100;
 export const SCORE_MIN = 0;
-/** Statement paid in full by the next 1st. */
-export const ON_TIME_POINTS = 3;
+/**
+ * Statement paid in full by the next 1st: no points of its own. Points for
+ * paying back come per good repayment cycle (limit.rules.ts), so the same
+ * good behaviour isn't counted twice.
+ */
+export const ON_TIME_POINTS = 0;
 /** Late months in a row: 1st, 2nd, 3rd and later. */
 export const LATE_PENALTIES = [10, 15, 20] as const;
 /** Kept per late month when an overdue run is paid back (the "late mark"). */

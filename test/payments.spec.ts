@@ -14,10 +14,15 @@ import { AdminKeyGuard } from '../src/credit/admin-key.guard.js';
 import { CashOut, CashOutSchema } from '../src/credit/schemas/cash-out.schema.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
+import { CreditCycleService } from '../src/score/credit-cycle.service.js';
+import { CreditCycle, CreditCycleDocument, LimitEvent, LimitEventDocument } from '../src/score/schemas/credit-cycle.schema.js';
+import { ScoreEvent, ScoreEventDocument } from '../src/score/schemas/score.schema.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { Customer, CustomerDocument, CustomerSchema } from '../src/customer/schemas/customer.schema.js';
 import { BankCrypto } from '../src/payments/bank-crypto.js';
+import { buildNotificationMessage } from '../src/transaction/notification-message.js';
 import { IfscService } from '../src/payments/ifsc.service.js';
 import {
   AdminPaymentsController,
@@ -64,6 +69,10 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
   let debts: Model<KaapyDebtDocument>;
   let payments: Model<PaymentDocument>;
   let withdrawals: Model<WithdrawalDocument>;
+  let cycles: Model<CreditCycleDocument>;
+  let limitEvents: Model<LimitEventDocument>;
+  let scoreEvents: Model<ScoreEventDocument>;
+  let cycleService: CreditCycleService;
   const env: Record<string, string | undefined> = {};
   const fetchMock = vi.fn();
 
@@ -81,6 +90,7 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
           { name: Withdrawal.name, schema: WithdrawalSchema },
         ]),
         CustomerAppModelsModule,
+        CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [
@@ -119,7 +129,11 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
     debts = moduleRef.get(getModelToken(KaapyDebt.name));
     payments = moduleRef.get(getModelToken(Payment.name));
     withdrawals = moduleRef.get(getModelToken(Withdrawal.name));
-    for (const model of [customers, transactions, accounts, shops, debts, payments, withdrawals] as Model<unknown>[]) {
+    cycles = moduleRef.get(getModelToken(CreditCycle.name));
+    limitEvents = moduleRef.get(getModelToken(LimitEvent.name));
+    scoreEvents = moduleRef.get(getModelToken(ScoreEvent.name));
+    cycleService = moduleRef.get(CreditCycleService);
+    for (const model of [customers, transactions, accounts, shops, debts, payments, withdrawals, cycles, limitEvents, scoreEvents] as Model<unknown>[]) {
       await model.createCollection();
       await model.syncIndexes();
     }
@@ -134,7 +148,7 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
 
   let orderCount = 0;
   beforeEach(async () => {
-    for (const model of [customers, transactions, accounts, shops, debts, payments, withdrawals] as Model<unknown>[]) {
+    for (const model of [customers, transactions, accounts, shops, debts, payments, withdrawals, cycles, limitEvents, scoreEvents] as Model<unknown>[]) {
       await model.deleteMany({});
     }
     Object.assign(env, {
@@ -374,6 +388,96 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
     });
   });
 
+  describe('cash advance at a shop goes into the Kaapy wallet', () => {
+    const entry = (auth: Record<string, string>, khataId: string, type: 'gave' | 'got', amount: number) =>
+      http().post(`/customers/${khataId}/transactions`).set(auth).send({ amount, clientRequestId: randomUUID(), type });
+
+    it("the owner's example: ₹160 wallet, ₹100 cash advance at a shop → ₹260 wallet, spendable at any shop", async () => {
+      const customer = await newAccount({ walletBalance: 16000 });
+      const shop = await newShop();
+      await shops.updateOne({ _id: shop.id }, { $set: { payoutBalance: 10000 } }); // ₹100 in the shop's Kaapy balance
+      const other = await newShop('Gupta Kirana');
+      const khata = await khataAt(shop.id, 0);
+
+      const got = await entry(shop.auth, khata.id, 'got', 10000).expect(201);
+      expect(got.body.balance).toBe(0); // no advance kept at this shop
+      expect(got.body.transaction).toMatchObject({ toWallet: 10000, type: 'got' });
+      expect(await walletOf(customer.id)).toBe(26000);
+      expect(await shopBalance(shop.id)).toBe(0); // the shop kept the cash: its Kaapy balance paid for it
+      const entries = await transactions.find({ customerId: khata._id }).sort({ _id: 1 }).lean();
+      expect(entries.map((item) => [item.type, item.amount, item.balanceAfter])).toEqual([
+        ['got', 10000, -10000],
+        ['to_wallet', 10000, 0],
+      ]);
+      const ledger = (await http().get(`/customers/${khata.id}/transactions`).set(shop.auth).expect(200)).body;
+      expect(ledger.items.map((item: { type: string }) => item.type)).toEqual(['to_wallet', 'got']);
+
+      // Spent at another shop: paid from the wallet.
+      const otherKhata = await khataAt(other.id, 0);
+      await entry(other.auth, otherKhata.id, 'gave', 20000).expect(201);
+      expect(await balanceOf(otherKhata._id)).toBe(0);
+      expect(await walletOf(customer.id)).toBe(6000);
+      expect(await shopBalance(other.id)).toBe(20000);
+
+      // The message says where the money went, and no advance.
+      const text = buildNotificationMessage({
+        amount: 10000,
+        balanceAfter: -10000,
+        createdAt: new Date('2026-12-14T06:00:00.000Z'),
+        note: null,
+        shopName: 'Sharma Store',
+        toWallet: 10000,
+        type: 'got',
+      });
+      expect(text).toContain('Rs.100 received');
+      expect(text).toContain('No dues. Rs.100 added to your Kaapy wallet.');
+      expect(text).not.toContain('Advance');
+    });
+
+    it("the owner's rule: the shop can add to a customer's wallet only what its own Kaapy balance covers", async () => {
+      const customer = await newAccount({ walletBalance: 16000 });
+      const shop = await newShop();
+      await shops.updateOne({ _id: shop.id }, { $set: { payoutBalance: 5000 } }); // only ₹50
+      const khata = await khataAt(shop.id, 0);
+
+      // ₹100 to add, ₹50 balance: refused, nothing changes.
+      const refused = await entry(shop.auth, khata.id, 'got', 10000).expect(422);
+      expect(refused.body).toMatchObject({ available: 5000, code: 'shop_balance_low', max: 5000 });
+      expect(await walletOf(customer.id)).toBe(16000);
+      expect(await shopBalance(shop.id)).toBe(5000);
+      expect(await balanceOf(khata._id)).toBe(0);
+      expect(await transactions.countDocuments({ customerId: khata._id })).toBe(0);
+
+      // ₹50 fits.
+      await entry(shop.auth, khata.id, 'got', 5000).expect(201);
+      expect(await walletOf(customer.id)).toBe(21000);
+      expect(await shopBalance(shop.id)).toBe(0);
+
+      // Nothing left in the shop's balance: no more wallet money, but paying off udhaar always works.
+      expect((await entry(shop.auth, khata.id, 'got', 100).expect(422)).body).toMatchObject({ available: 0, max: 0 });
+      await customers.updateOne({ _id: khata._id }, { $set: { balance: 3000 } }); // owes ₹30
+      expect((await entry(shop.auth, khata.id, 'got', 5000).expect(422)).body).toMatchObject({ available: 0, max: 3000 });
+      await entry(shop.auth, khata.id, 'got', 3000).expect(201);
+      expect(await balanceOf(khata._id)).toBe(0);
+    });
+
+    it('only the cash beyond what is owed goes to the wallet; customers without the app keep the advance', async () => {
+      const customer = await newAccount();
+      const shop = await newShop();
+      await shops.updateOne({ _id: shop.id }, { $set: { payoutBalance: 10000 } });
+      const khata = await khataAt(shop.id, 3000);
+      await entry(shop.auth, khata.id, 'got', 10000).expect(201);
+      expect(await balanceOf(khata._id)).toBe(0);
+      expect(await walletOf(customer.id)).toBe(7000);
+      expect(await shopBalance(shop.id)).toBe(3000);
+
+      const noApp = await customers.create({ balance: 0, name: 'No App', phone: '+919000000001', shopId: new Types.ObjectId(shop.id) });
+      await entry(shop.auth, noApp.id, 'got', 5000).expect(201);
+      expect(await balanceOf(noApp._id)).toBe(-5000);
+      expect(await transactions.countDocuments({ customerId: noApp._id, type: TransactionType.TO_WALLET })).toBe(0);
+    });
+  });
+
   describe('shop bank details and withdrawals', () => {
     const bankDetails = { accountNumber: '123456789012', accountType: 'savings', holderName: 'Ramesh Sharma', ifsc: 'hdfc0001234' };
 
@@ -541,6 +645,130 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
       const paid = (await http().post(`/admin/withdrawals/${again.id}/paid`).set(admin).send({ reference: 'IMPS 2' }).expect(200)).body;
       expect(paid).toMatchObject({ paymentReference: 'IMPS 2', status: 'paid' });
       expect(await shopBalance(shop.id)).toBe(0);
+    });
+  });
+
+  describe('Kaapy limit: repayment cycles raise the score and the limit', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const entry = (auth: Record<string, string>, khataId: string, type: 'gave' | 'got', amount: number) =>
+      http().post(`/customers/${khataId}/transactions`).set(auth).send({ amount, clientRequestId: randomUUID(), type }).expect(201);
+    /** An account that joined `days` ago (the ladder checks account age). */
+    async function member(days: number, fields: Record<string, unknown> = {}) {
+      const customer = await newAccount(fields);
+      await accounts.collection.updateOne({ _id: new Types.ObjectId(customer.id) }, { $set: { createdAt: new Date(Date.now() - days * DAY) } });
+      return customer;
+    }
+    /** Moves the open cycle's start back, as if the udhaar was given `days` ago. */
+    const startedDaysAgo = (days: number) => cycles.updateOne({ status: 'open' }, { $set: { startedAt: new Date(Date.now() - days * DAY) } });
+    const account = async (id: string) => (await accounts.findById(id).lean())!;
+
+    it("the owner's example: ₹100 limit, ₹100 udhaar paid back on time → score up, limit ₹250", async () => {
+      const customer = await member(10);
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      expect(await cycles.findOne({ status: 'open' }).lean()).toMatchObject({ limitAtStart: 10000, peakUsed: 10000 });
+
+      await startedDaysAgo(3);
+      await entry(shop.auth, khata.id, 'got', 10000);
+      expect(await cycles.findOne().lean()).toMatchObject({ limitAfter: 25000, limitBefore: 10000, points: 2, repaidCash: 10000, status: 'good' });
+      expect(await account(customer.id)).toMatchObject({ creditLimit: 25000, score: 77 });
+      expect(await scoreEvents.findOne().lean()).toMatchObject({ delta: 2, type: 'good_cycle' });
+      expect(await limitEvents.findOne().lean()).toMatchObject({ after: 25000, before: 10000, reason: 'good_cycle' });
+
+      // What the next step needs, for the app.
+      const progress = (await cycleService.progress(new Types.ObjectId(customer.id)))!;
+      expect(progress).toMatchObject({ cycle: null, goodCycles: 1, limit: 25000, max: 500000, next: { limit: 50000 } });
+      expect(progress.next!.requirements.map((item) => [item.key, item.ok])).toEqual([['score', false], ['cycles', false], ['age', false]]);
+    });
+
+    it('online repayment counts too; repaid within 30 days (not 7) gives +1', async () => {
+      const customer = await member(10);
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await entry(shop.auth, khata.id, 'gave', 6000);
+      await startedDaysAgo(12);
+      await pay(customer.auth, 6000);
+      expect(await cycles.findOne().lean()).toMatchObject({ points: 1, repaidOnline: 6000, status: 'good' });
+      expect(await account(customer.id)).toMatchObject({ creditLimit: 25000, score: 76 });
+    });
+
+    it("doesn't count: repaid within 24 hours, under half the limit, or later than 30 days", async () => {
+      const customer = await member(10);
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      await entry(shop.auth, khata.id, 'got', 10000); // at once
+      await entry(shop.auth, khata.id, 'gave', 4000); // under half of ₹100
+      await startedDaysAgo(2);
+      await entry(shop.auth, khata.id, 'got', 4000);
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      await startedDaysAgo(31);
+      await entry(shop.auth, khata.id, 'got', 10000);
+
+      const ended = await cycles.find().sort({ startedAt: -1 }).lean();
+      expect(ended.map((cycle) => [cycle.status, cycle.reasons]).sort()).toEqual([
+        ['not_counted', ['late']],
+        ['not_counted', ['low_use']],
+        ['not_counted', ['too_quick']],
+      ]);
+      expect(await account(customer.id)).toMatchObject({ creditLimit: 10000, score: 75 });
+    });
+
+    it("wallet-paid udhaar isn't credit use; part paid back keeps the cycle open", async () => {
+      await member(10, { walletBalance: 10000 });
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      expect(await cycles.countDocuments()).toBe(0);
+
+      await entry(shop.auth, khata.id, 'gave', 8000);
+      await startedDaysAgo(2);
+      await entry(shop.auth, khata.id, 'got', 3000);
+      expect(await cycles.findOne().lean()).toMatchObject({ repaidCash: 3000, status: 'open' });
+    });
+
+    it('another good cycle within 7 days gives nothing; the ladder needs account age', async () => {
+      const customer = await member(3);
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      await startedDaysAgo(2);
+      await entry(shop.auth, khata.id, 'got', 10000);
+      // Good (+2), but the account is 3 days old: ₹250 needs 7 days.
+      expect(await cycles.findOne().lean()).toMatchObject({ points: 2, status: 'good', stepBlockers: ['age'] });
+      expect(await account(customer.id)).toMatchObject({ creditLimit: 10000, score: 77 });
+
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      await startedDaysAgo(2);
+      await entry(shop.auth, khata.id, 'got', 10000);
+      expect(await cycles.findOne({ status: 'not_counted' }).lean()).toMatchObject({ reasons: ['too_soon'] });
+      expect((await account(customer.id)).score).toBe(77);
+    });
+
+    it('a partly paid bill freezes the next step; the freeze is used up by good cycles', async () => {
+      const customer = await member(30, { limitFreezeCycles: 1 });
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await entry(shop.auth, khata.id, 'gave', 10000);
+      await startedDaysAgo(2);
+      await entry(shop.auth, khata.id, 'got', 10000);
+      expect(await cycles.findOne().lean()).toMatchObject({ points: 2, stepBlockers: ['frozen'] });
+      expect(await account(customer.id)).toMatchObject({ creditLimit: 10000, limitFreezeCycles: 0 });
+    });
+
+    it('nobody goes above ₹5,000: older higher limits read as the cap', async () => {
+      const customer = await member(400, { creditLimit: 900000 });
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      const refused = await http()
+        .post(`/customers/${khata.id}/transactions`)
+        .set(shop.auth)
+        .send({ amount: 500100, clientRequestId: randomUUID(), type: 'gave' })
+        .expect(422);
+      expect(refused.body).toMatchObject({ available: 500000, code: 'credit_limit' });
+      expect((await cycleService.progress(new Types.ObjectId(customer.id)))!).toMatchObject({ limit: 500000, next: null });
     });
   });
 });

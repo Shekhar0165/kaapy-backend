@@ -51,6 +51,8 @@ export interface NotificationMessageInput {
   createdAt: Date;
   /** Integer paise, the customer's balance right after this entry. */
   balanceAfter: number;
+  /** got: the part (paise) that went into their Kaapy wallet instead of an advance here. */
+  toWallet?: number;
   /** Message language; English when missing. */
   language?: LanguageCode;
   /** Put the item or note in the message (default true). */
@@ -160,12 +162,14 @@ export function buildNotificationMessage(input: NotificationMessageInput): strin
   const ellipsis = isEnglish ? '...' : '…';
   const money = isEnglish ? formatRs : formatRupee;
 
+  const toWallet = input.toWallet ?? 0;
+  const balanceAfter = input.balanceAfter + toWallet;
   const balanceLine =
-    input.balanceAfter > 0
-      ? fill(templates.due, { balance: money(input.balanceAfter) })
-      : input.balanceAfter < 0
-        ? fill(templates.advance, { balance: money(input.balanceAfter) })
-        : templates.settled;
+    (balanceAfter > 0
+      ? fill(templates.due, { balance: money(balanceAfter) })
+      : balanceAfter < 0
+        ? fill(templates.advance, { balance: money(balanceAfter) })
+        : templates.settled) + (toWallet > 0 ? ` ${fill(templates.toWallet, { amount: money(toWallet) })}` : '');
 
   const fullShop = clean(input.shopName) || 'Your shop';
   const fullNote = input.type === 'gave' && input.includeNote !== false && input.note ? clean(input.note) : '';

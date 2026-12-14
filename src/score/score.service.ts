@@ -19,7 +19,11 @@ import {
   ScoreStatement,
   ScoreStatementDocument,
 } from './schemas/score.schema.js';
-import { bandOf, clampScore, pointsBack, reviewStatement, SCORE_MAX, SCORE_START, type ScoreBand } from './score.rules.js';
+import { creditLimitOf } from '../credit/credit.js';
+import { CreditCycleService, type LimitProgressView } from './credit-cycle.service.js';
+import { LIMIT_CAP_PAISE, limitAfterBill } from './limit.rules.js';
+import { applyScoreEvent } from './score-events.js';
+import { bandOf, pointsBack, reviewStatement, SCORE_MAX, SCORE_START, type ScoreBand } from './score.rules.js';
 
 const CHECK_EVERY_MS = 60 * 60 * 1000;
 const FIRST_CHECK_AFTER_MS = 60 * 1000;
@@ -62,6 +66,8 @@ export type ScoreView = {
   } | null;
   current: ScoreStatementView | null;
   events: ScoreEventView[];
+  /** The credit limit, what the next step needs and the last limit changes. */
+  limit: LimitProgressView | null;
 };
 
 export type ScoreRunResult = { period: string; alreadyDone: boolean; reviewed: number; statements: number; recovered: number };
@@ -105,6 +111,7 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
     @InjectModel(ScoreStatement.name) private readonly statementModel: Model<ScoreStatementDocument>,
     @InjectModel(ScoreEvent.name) private readonly eventModel: Model<ScoreEventDocument>,
     @InjectConnection() private readonly connection: Connection,
+    private readonly cycles: CreditCycleService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -125,6 +132,8 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
   private async tick(): Promise<void> {
     // Accounts from before the score existed start at 75 too.
     await this.accountModel.updateMany({ score: { $exists: false } }, { $set: { score: SCORE_START } }).exec();
+    // Nobody's limit goes above the cap (limits an admin set higher before the cap existed).
+    await this.accountModel.updateMany({ creditLimit: { $gt: LIMIT_CAP_PAISE } }, { $set: { creditLimit: LIMIT_CAP_PAISE } }).exec();
     await this.runDue();
     await this.sweepOverdue();
   }
@@ -227,7 +236,10 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
       if (closed.modifiedCount !== 1) return; // reviewed by someone else
       const base = { due: statement.due, paid, period };
       if (review.outcome === 'on_time') {
-        await this.applyEvent(account._id, `review:${period}`, 'on_time', review.delta, { ...base, lateMonths: null }, undefined, session);
+        // Points for paying come per good repayment cycle; a bill paid in full only records the outcome.
+        if (review.delta !== 0) {
+          await this.applyEvent(account._id, `review:${period}`, 'on_time', review.delta, { ...base, lateMonths: null }, undefined, session);
+        }
         return;
       }
       await this.applyEvent(
@@ -245,6 +257,19 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
         }),
         session,
       );
+      // The limit: freeze, down 1 or 2 steps, or back to the start; never above what the new score allows.
+      const after = await this.accountModel.findById(account._id).select('score creditLimit').session(session).lean().exec();
+      if (!after) return;
+      const before = creditLimitOf(after);
+      const score = after.score ?? SCORE_START;
+      const change = limitAfterBill({ limit: before, lateMonths: review.lateMonths, outcome: review.outcome, score });
+      if (change.reason) {
+        await this.cycles.applyBillChange(
+          account._id,
+          { after: change.limit, before, freezeCycles: change.freezeCycles, lateMonths: review.lateMonths, period, reason: change.reason, score },
+          session,
+        );
+      }
     });
     return true;
   }
@@ -283,21 +308,12 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
     overdue: ((applied: number) => ScoreOverdueState | null) | undefined,
     session: import('mongoose').ClientSession,
   ): Promise<boolean> {
-    if (await this.eventModel.exists({ accountId, key }).session(session).exec()) return false;
-    const account = await this.accountModel.findById(accountId).select('score').session(session).lean().exec();
-    if (!account) return false;
-    const before = account.score ?? SCORE_START;
-    const after = clampScore(before + delta);
-    const applied = after - before;
-    const set: Record<string, unknown> = { score: after };
-    if (overdue) set.scoreOverdue = overdue(applied);
-    // The version check makes a concurrent change to the score retry instead of overwriting it.
-    const moved = await this.accountModel
-      .updateOne({ _id: accountId, score: account.score ?? { $exists: false } }, { $set: set }, { session })
-      .exec();
-    if (moved.modifiedCount !== 1 && moved.matchedCount !== 1) throw new Error('Score changed concurrently; retry');
-    await this.eventModel.create([{ accountId, delta: applied, key, scoreAfter: after, type, ...details }], { session });
-    return true;
+    const after = await applyScoreEvent(
+      { account: this.accountModel, event: this.eventModel },
+      { accountId, delta, details, key, overdue, type },
+      session,
+    );
+    return after !== null;
   }
 
   // ---- Money ----------------------------------------------------------------------------------
@@ -416,6 +432,7 @@ export class ScoreService implements OnApplicationBootstrap, OnModuleDestroy {
             since: overdue.since,
           }
         : null,
+      limit: await this.cycles.progress(id),
       score,
       ...(options.statements ? { statements: statementViews } : {}),
     };
