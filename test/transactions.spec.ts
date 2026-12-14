@@ -3,6 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
+import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { FirebaseService } from '../src/firebase/firebase.service.js';
+import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { Model, Types } from 'mongoose';
@@ -20,6 +23,8 @@ import {
   TransactionDocument,
   TransactionSchema,
 } from '../src/transaction/schemas/transaction.schema.js';
+import { NotificationEmailService } from '../src/transaction/notification-email.service.js';
+import { NotificationService } from '../src/transaction/notification.service.js';
 import { TransactionController } from '../src/transaction/transaction.controller.js';
 import { TransactionService } from '../src/transaction/transaction.service.js';
 import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
@@ -30,6 +35,7 @@ describe('/customers/:customerId/transactions', () => {
   let app: INestApplication<Server>;
   let customers: Model<CustomerDocument>;
   let transactions: Model<TransactionDocument>;
+  let accounts: Model<CustomerAccountDocument>;
   let jwt: JwtService;
 
   beforeAll(async () => {
@@ -42,15 +48,19 @@ describe('/customers/:customerId/transactions', () => {
           { name: Transaction.name, schema: TransactionSchema },
           { name: Shop.name, schema: ShopSchema },
         ]),
+        CustomerAppModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [CustomerController, TransactionController],
       providers: [
         CustomerService,
         TransactionService,
+        NotificationService,
         SessionService,
         JwtAuthGuard,
         { provide: RedisService, useValue: new FakeRedisService() },
+        { provide: NotificationEmailService, useValue: { send: async () => ({ ok: true }) } },
+        { provide: FirebaseService, useValue: { isConfigured: false, sendToTokens: async () => ({ invalidTokens: [], successCount: 0 }) } },
       ],
     }).compile();
 
@@ -59,10 +69,13 @@ describe('/customers/:customerId/transactions', () => {
     await app.init();
     customers = moduleRef.get(getModelToken(Customer.name));
     transactions = moduleRef.get(getModelToken(Transaction.name));
+    accounts = moduleRef.get(getModelToken(CustomerAccount.name));
     jwt = moduleRef.get(JwtService);
     // Collections must exist before use inside a transaction; also builds the unique indexes.
     await customers.createCollection();
     await transactions.createCollection();
+    await accounts.createCollection();
+    await accounts.syncIndexes();
     await customers.syncIndexes();
     await transactions.syncIndexes();
   }, 180000);
@@ -75,6 +88,7 @@ describe('/customers/:customerId/transactions', () => {
   beforeEach(async () => {
     await transactions.deleteMany({});
     await customers.deleteMany({});
+    await accounts.deleteMany({});
   });
 
   const http = () => request(app.getHttpServer());
@@ -368,6 +382,98 @@ describe('/customers/:customerId/transactions', () => {
 
       await addEntry(shop, id, { type: 'got', amount: 50000 }).expect(201);
       await http().delete(`/customers/${id}`).set(shop.auth).expect(204);
+    });
+  });
+  describe('Kaapy credit (₹100 across all shops for customers with the app)', () => {
+    const PHONE = '+919876500001';
+    const withApp = (fields: Record<string, unknown> = {}) =>
+      accounts.create({ creditTermsAcceptedAt: new Date(), email: `${randomUUID()}@gmail.com`, phone: PHONE, ...fields });
+
+    it('no customer account: no limit', async () => {
+      const shop = await newShop();
+      const id = await newCustomer(shop.shopId, { phone: PHONE });
+      await addEntry(shop, id, { type: 'gave', amount: 500000 }).expect(201);
+    });
+
+    it('up to ₹100 of udhaar, then the entry is refused and nothing is saved', async () => {
+      await withApp();
+      const shop = await newShop();
+      const id = await newCustomer(shop.shopId, { phone: PHONE });
+      await addEntry(shop, id, { type: 'gave', amount: 6000 }).expect(201);
+
+      const refused = await addEntry(shop, id, { type: 'gave', amount: 5000 }).expect(422);
+      expect(refused.body).toMatchObject({ available: 4000, code: 'credit_limit' });
+      expect(await balanceOf(id)).toBe(6000);
+      expect(await transactions.countDocuments({ customerId: new Types.ObjectId(id) })).toBe(1);
+
+      await addEntry(shop, id, { type: 'gave', amount: 4000 }).expect(201);
+      expect(await balanceOf(id)).toBe(10000);
+    });
+
+    it('one limit across shops, and paying back frees it up again', async () => {
+      await withApp();
+      const a = await newShop();
+      const b = await newShop();
+      const atA = await newCustomer(a.shopId, { phone: PHONE });
+      const atB = await newCustomer(b.shopId, { phone: PHONE });
+      await addEntry(a, atA, { type: 'gave', amount: 7000 }).expect(201);
+      const refused = await addEntry(b, atB, { type: 'gave', amount: 5000 }).expect(422);
+      expect(refused.body.available).toBe(3000);
+
+      await addEntry(a, atA, { type: 'got', amount: 7000 }).expect(201);
+      await addEntry(b, atB, { type: 'gave', amount: 10000 }).expect(201);
+    });
+
+    it("payments are always accepted; an advance is used before credit; another shop's advance doesn't count", async () => {
+      await withApp();
+      const a = await newShop();
+      const b = await newShop();
+      const atA = await newCustomer(a.shopId, { phone: PHONE });
+      const atB = await newCustomer(b.shopId, { phone: PHONE });
+      await addEntry(a, atA, { type: 'got', amount: 3000 }).expect(201); // ₹30 advance at A
+      // ₹130 at A: ₹30 from the advance, ₹100 of credit.
+      await addEntry(a, atA, { type: 'gave', amount: 13000 }).expect(201);
+      expect(await balanceOf(atA)).toBe(10000);
+      await addEntry(b, atB, { type: 'got', amount: 50000 }).expect(201); // advance at B
+      await addEntry(a, atA, { type: 'gave', amount: 100 }).expect(422);
+    });
+
+    it('over the limit already (limit lowered): new udhaar refused, but udhaar that only uses an advance is fine', async () => {
+      await withApp({ creditLimit: 5000 });
+      const shop = await newShop();
+      const id = await newCustomer(shop.shopId, { phone: PHONE, balance: 8000 });
+      await addEntry(shop, id, { type: 'gave', amount: 100 }).expect(422);
+      await addEntry(shop, id, { type: 'got', amount: 10000 }).expect(201); // -2000: advance
+      await addEntry(shop, id, { type: 'gave', amount: 2000 }).expect(201); // back to 0, no credit used
+    });
+
+    it('two shops saving at the same moment cannot pass the limit together', async () => {
+      await withApp();
+      const a = await newShop();
+      const b = await newShop();
+      const atA = await newCustomer(a.shopId, { phone: PHONE });
+      const atB = await newCustomer(b.shopId, { phone: PHONE });
+      const results = await Promise.all([
+        addEntry(a, atA, { type: 'gave', amount: 7000 }),
+        addEntry(b, atB, { type: 'gave', amount: 7000 }),
+      ]);
+      expect(results.map((r) => r.status).sort()).toEqual([201, 422]);
+      expect((await balanceOf(atA))! + (await balanceOf(atB))!).toBe(7000);
+    });
+
+    it('the shop sees the credit left on the customer, never what is owed elsewhere', async () => {
+      await withApp();
+      const a = await newShop();
+      const b = await newShop();
+      const atA = await newCustomer(a.shopId, { phone: PHONE });
+      const atB = await newCustomer(b.shopId, { phone: PHONE });
+      await addEntry(b, atB, { type: 'gave', amount: 2500 }).expect(201);
+      const { body } = await http().get(`/customers/${atA}`).set(a.auth).expect(200);
+      expect(body.credit).toEqual({ available: 7500, status: 'on' });
+      expect(JSON.stringify(body)).not.toMatch(/limit|wallet|blocked/);
+
+      const other = await newCustomer(a.shopId);
+      expect((await http().get(`/customers/${other}`).set(a.auth).expect(200)).body.credit).toBeNull();
     });
   });
 });

@@ -1,10 +1,11 @@
 import { Logger as NestLogger } from '@nestjs/common';
-import { NestFactory } from '@nestjs/core';
+import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { Logger } from 'nestjs-pino';
 import { AppModule, isObserveEnabled, ObserveInstrument } from './app.module.js';
+import { LogUnexpectedErrorsFilter } from './common/filters/log-unexpected-errors.filter.js';
 import { createValidationPipe } from './common/validation.js';
 import { helmetOptions } from './security/helmet.config.js';
 
@@ -13,6 +14,8 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
     ...(isObserveEnabled() ? { instrument: ObserveInstrument } : {}),
     bufferLogs: true,
+    // The Razorpay webhook signature is checked against the exact bytes received.
+    rawBody: true,
   });
   app.useLogger(app.get(Logger));
   app.use(helmet(helmetOptions));
@@ -23,6 +26,7 @@ async function bootstrap() {
     app.getHttpAdapter().getInstance().set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
   }
   app.useGlobalPipes(createValidationPipe());
+  app.useGlobalFilters(new LogUnexpectedErrorsFilter(app.get(HttpAdapterHost).httpAdapter));
   const config = app.get(ConfigService);
   const corsOrigins = config.get<string>('CORS_ORIGIN', '*')
     .split(',')

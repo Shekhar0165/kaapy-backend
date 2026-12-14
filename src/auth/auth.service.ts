@@ -50,6 +50,7 @@ export type ChangePasswordErrorCode =
   | 'NO_PASSWORD';
 
 export type SignupErrorCode =
+  | 'account_suspended'
   | 'account_exists_password'
   | 'account_exists_google'
   | 'email_send_failed'
@@ -105,6 +106,16 @@ function alreadyVerified() {
     HttpStatus.CONFLICT,
     'already_verified',
     'This email is already verified. Please log in.',
+  );
+}
+
+
+/** 403 for a suspended account (the apps show the message and stay logged out). */
+function accountSuspended() {
+  return codedError(
+    HttpStatus.FORBIDDEN,
+    'account_suspended',
+    'This account has been suspended by Kaapy. Please contact Kaapy support.',
   );
 }
 
@@ -579,6 +590,7 @@ export class AuthService {
   }
 
   private async issueTokens(shop: ShopDocument): Promise<TokenResponse> {
+    if (shop.suspendedAt) throw accountSuspended();
     const payload = { sub: shop.id, gmail: shop.gmail };
     const accessToken = await this.jwtService.signAsync(
       { ...payload, type: 'access' },

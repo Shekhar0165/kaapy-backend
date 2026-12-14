@@ -46,6 +46,15 @@ describe('/shops/me', () => {
       await http().get('/shops/me').set('Authorization', `Bearer ${refreshToken}`).expect(401);
     });
 
+    it('rejects a token with a non-ObjectId shop subject without a server error', async () => {
+      const token = await ctx.jwt.signAsync(
+        { sub: 'me', gmail: 'owner@gmail.com', type: 'access' },
+        { expiresIn: '1h' },
+      );
+
+      await http().get('/shops/me').set('Authorization', `Bearer ${token}`).expect(401);
+    });
+
     it('no longer exposes the list or by-id routes', async () => {
       const { id, accessToken } = await ctx.createShop();
       await http().get('/shops').set('Authorization', `Bearer ${accessToken}`).expect(404);

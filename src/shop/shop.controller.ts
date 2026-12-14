@@ -52,8 +52,8 @@ export class ShopController {
   @ApiOperation({
     summary: "Change the logged-in shop's language and message settings",
     description:
-      'Send any subset of language, messageLanguage, notifyCustomers, emailFallback, includeNote. ' +
-      'Only enabled language codes are accepted.',
+      'Send any subset of language, messageLanguage, notifyCustomers, includeNote. ' +
+      'Only enabled language codes are accepted. emailFallback is still accepted but no longer used.',
   })
   @ApiOkResponse({ type: ShopProfileDto })
   @ApiBadRequestResponse({ description: 'Unknown or disabled language, wrong types, or unknown fields' })

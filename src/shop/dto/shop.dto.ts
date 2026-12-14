@@ -143,10 +143,10 @@ export class ShopSettingsDto {
   @ApiProperty({ enum: MESSAGE_LANGUAGES, example: 'en' })
   messageLanguage!: MessageLanguage;
 
-  @ApiProperty({ example: true })
+  @ApiProperty({ example: true, description: 'Email customers (who have an email saved) on every entry' })
   notifyCustomers!: boolean;
 
-  @ApiProperty({ example: true })
+  @ApiProperty({ example: true, deprecated: true, description: 'No longer used' })
   emailFallback!: boolean;
 
   @ApiProperty({ example: true })
@@ -174,7 +174,7 @@ export class UpdateShopSettingsDto {
   @IsBoolean()
   notifyCustomers?: boolean;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ deprecated: true, description: 'No longer used; accepted for older clients' })
   @IsPresentOrAbsent()
   @NoImplicitConversion()
   @IsBoolean()

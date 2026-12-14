@@ -34,6 +34,16 @@ export class EmailService {
     );
   }
 
+  async sendCustomerSignupCode(email: string, code: string): Promise<void> {
+    await this.send(
+      email,
+      'Confirm your Kaapy account',
+      `<p>Use this code to confirm your email and finish creating your Kaapy account:</p>
+       <p><strong>${this.escape(code)}</strong></p>
+       <p>This code expires in 10 minutes. If you didn't ask for it, you can ignore this email.</p>`,
+    );
+  }
+
   async sendPasswordResetCode(email: string, code: string): Promise<void> {
     await this.send(
       email,

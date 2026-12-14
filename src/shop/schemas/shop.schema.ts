@@ -52,8 +52,7 @@ export class ShopAddress {
   @Prop({ type: String, required: true, enum: Object.values(AddressSource) })
   source!: AddressSource;
 
-  // No 2dsphere index: nothing queries shops by location yet. Add one when a
-  // "shops near me" style query needs it.
+  // 2dsphere-indexed (see below): the customer app lists shops nearest first.
   @Prop({ type: GeoPointSchema })
   location?: GeoPoint;
 
@@ -62,18 +61,24 @@ export class ShopAddress {
 
 export const ShopAddressSchema = SchemaFactory.createForClass(ShopAddress);
 
-/** How the shop's customers are messaged. Read on the server when an entry is saved. */
+/** How the shop's customers are emailed. Read on the server when an entry is saved. */
 @Schema({ _id: false })
 export class ShopSettings {
-  /** 'en' = English (GSM-7, cheapest); 'app' = the shop's language. */
+  /** 'en' = English; 'app' = the shop's language. */
   @Prop({ type: String, enum: MESSAGE_LANGUAGES, default: 'en' })
   messageLanguage!: MessageLanguage;
 
-  /** Message the customer on every entry. Off: entries are saved with status 'skipped'. */
+  /**
+   * Email the customer (when their email is saved) on every entry. Off, or no
+   * email saved: entries are saved with status 'skipped'.
+   */
   @Prop({ type: Boolean, default: true })
   notifyCustomers!: boolean;
 
-  /** Email the customer (if their email is saved) when the SMS fails. */
+  /**
+   * No longer used: it switched the email sent when an SMS failed, and the app
+   * no longer sends SMS. Still stored and accepted so older clients keep working.
+   */
   @Prop({ type: Boolean, default: true })
   emailFallback!: boolean;
 
@@ -83,6 +88,43 @@ export class ShopSettings {
 }
 
 export const ShopSettingsSchema = SchemaFactory.createForClass(ShopSettings);
+
+export const BANK_ACCOUNT_TYPES = ['savings', 'current'] as const;
+export type BankAccountType = (typeof BANK_ACCOUNT_TYPES)[number];
+
+/** Where Kaapy sends the shop's withdrawals. The account number is stored encrypted. */
+@Schema({ _id: false })
+export class ShopBankDetails {
+  @Prop({ required: true, trim: true, maxlength: 100 })
+  holderName!: string;
+
+  /** AES-256-GCM (see payments/bank-crypto.ts); never sent to the apps. */
+  @Prop({ required: true })
+  accountNumberEnc!: string;
+
+  @Prop({ required: true })
+  accountNumberLast4!: string;
+
+  @Prop({ required: true, uppercase: true })
+  ifsc!: string;
+
+  @Prop({ required: true })
+  bankName!: string;
+
+  @Prop({ type: String, default: '' })
+  branch!: string;
+
+  @Prop({ type: String, default: '' })
+  city!: string;
+
+  @Prop({ type: String, enum: BANK_ACCOUNT_TYPES, required: true })
+  accountType!: BankAccountType;
+
+  @Prop({ type: Date, required: true })
+  updatedAt!: Date;
+}
+
+export const ShopBankDetailsSchema = SchemaFactory.createForClass(ShopBankDetails);
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   emailFallback: true,
@@ -155,6 +197,42 @@ export class Shop {
 
   @Prop({ type: ShopSettingsSchema, default: () => ({}) })
   settings!: ShopSettings;
+
+  /**
+   * The code in the shop's QR (kaapy://shop/<code>), made the first time the
+   * owner opens Show QR. Customers scan it to ask for a khata.
+   */
+  @Prop({ type: String })
+  qrCode?: string;
+
+  /** UPI ID Kaapy sends cash-outs to (set by the owner before cashing out). */
+  @Prop({ type: String, trim: true, maxlength: 320 })
+  payoutUpiId?: string;
+
+  /** Bank account for withdrawals (set by the owner before the first withdrawal). */
+  @Prop({ type: ShopBankDetailsSchema, default: undefined })
+  bankDetails?: ShopBankDetails;
+
+  /**
+   * The shop's Kaapy wallet (paise), withdrawn to the bank account: Kaapy
+   * pays every udhaar to a Kaapy-credit customer here at once, plus the
+   * shop's 1% of interest and customers' online and wallet payments. Cash a
+   * shop collects for what Kaapy already paid is taken back from it, so it
+   * can go below zero (the shop then owes Kaapy that much).
+   */
+  @Prop({ type: Number, default: 0 })
+  payoutBalance?: number;
+
+  /**
+   * Set by Kaapy staff from the admin panel: the account is suspended (can't
+   * log in, every device is logged out, no entries). Cleared when staff unsuspend it.
+   */
+  @Prop({ type: Date, default: null })
+  suspendedAt?: Date | null;
+
+  /** Why staff suspended it (shown only in the admin panel). */
+  @Prop({ type: String, default: null, maxlength: 200 })
+  suspendReason?: string | null;
 }
 
 export const ShopSchema = SchemaFactory.createForClass(Shop);
@@ -162,3 +240,7 @@ export const ShopSchema = SchemaFactory.createForClass(Shop);
 // One shop per email. The schema already trims and lowercases `gmail`, so this is
 // unique on the normalized address (and stops two parallel sign-ups racing).
 ShopSchema.index({ gmail: 1 }, { unique: true });
+// Customers' "shops near me" list ($geoNear). Shops without a map point are skipped by the index.
+ShopSchema.index({ 'addressDetails.location': '2dsphere' });
+// Scanned QR codes find their shop; no two shops share one.
+ShopSchema.index({ qrCode: 1 }, { unique: true, sparse: true });

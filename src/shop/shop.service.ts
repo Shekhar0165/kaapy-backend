@@ -5,7 +5,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { hasUsablePassword } from '../auth/password.js';
 import { GeocodingService, ReverseGeocodeResult } from '../geocoding/geocoding.service.js';
 import { RedisService } from '../redis/redis.service.js';
@@ -89,6 +89,9 @@ export class ShopService {
 
   /** Loads the caller's own shop; the id always comes from the access token. */
   private async findOwnShop(shopId: string): Promise<ShopDocument> {
+    if (!Types.ObjectId.isValid(shopId)) {
+      throw new UnauthorizedException('Invalid shop session');
+    }
     const shop = await this.shopModel.findById(shopId).select('+passwordHash').exec();
     if (!shop) {
       // The token is valid but the shop was deleted.

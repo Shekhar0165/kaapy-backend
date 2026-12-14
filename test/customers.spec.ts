@@ -2,6 +2,7 @@ import type { Server } from 'node:http';
 import { INestApplication } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
+import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { Model, Types } from 'mongoose';
@@ -60,6 +61,7 @@ describe('/customers', () => {
       imports: [
         MongooseModule.forRoot(mongo.getUri('kaapy-test')),
         MongooseModule.forFeature([{ name: Customer.name, schema: CustomerSchema }]),
+        CustomerAppModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [CustomerController],
@@ -98,15 +100,10 @@ describe('/customers', () => {
       { expiresIn: '1h' },
     );
     const auth = { Authorization: `Bearer ${token}` };
-    return {
-      shopId,
-      auth,
-      add: (name: string, phone: string) =>
-        http().post('/customers').set(auth).send({ name, phone, source: 'manual' }),
-    };
+    return { shopId, auth };
   }
 
-  /** Inserts directly, for balances and dates the API can't set yet. */
+  /** Inserts directly: shops can't add customers, so tests start from existing ones. */
   async function seed(shopId: string, fields: Partial<Customer> & { name: string; phone: string }) {
     const doc = await model.create({ shopId: new Types.ObjectId(shopId), ...fields });
     return doc.id as string;
@@ -114,7 +111,6 @@ describe('/customers', () => {
 
   describe('authentication', () => {
     it.each([
-      ['post', '/customers'],
       ['get', '/customers'],
       ['get', `/customers/${new Types.ObjectId()}`],
       ['patch', `/customers/${new Types.ObjectId()}`],
@@ -132,74 +128,26 @@ describe('/customers', () => {
     });
   });
 
-  describe('POST /customers', () => {
-    it('creates a customer with a normalized phone and zero balance', async () => {
-      const shop = await newShop();
-
-      const { body } = await shop.add('  Ramesh Kumar ', '+91 98765-43210').expect(201);
-
-      expect(body).toEqual({
-        id: expect.any(String),
-        name: 'Ramesh Kumar',
-        phone: '+919876543210',
-        email: null,
-        balance: 0,
-        lastEntryAt: null,
-        createdAt: expect.any(String),
-        updatedAt: expect.any(String),
-      });
-      expect(body).not.toHaveProperty('shopId');
-      const stored = await model.findById(body.id).lean();
-      expect(stored?.shopId.toString()).toBe(shop.shopId);
-      expect(stored?.source).toBe('manual');
-    });
-
-    it('returns 409 with the existing customer for a duplicate phone in any format', async () => {
-      const shop = await newShop();
-      const { body: first } = await shop.add('Ramesh Kumar', '9876543210').expect(201);
-
-      const { body } = await shop.add('Ramesh K', '09876543210').expect(409);
-
-      expect(body).toMatchObject({
-        code: 'CUSTOMER_EXISTS',
-        customer: { id: first.id, name: 'Ramesh Kumar' },
-      });
-      expect(await model.countDocuments()).toBe(1);
-    });
-
-    it('lets two different shops add the same phone', async () => {
-      const a = await newShop();
-      const b = await newShop();
-      await a.add('Ramesh Kumar', '9876543210').expect(201);
-      await b.add('Ramesh Kumar', '9876543210').expect(201);
-    });
-
-    it('restores a deleted customer instead of failing', async () => {
-      const shop = await newShop();
-      const { body: created } = await shop.add('Ramesh Kumar', '9876543210').expect(201);
-      await http().delete(`/customers/${created.id}`).set(shop.auth).expect(204);
-
-      const { body } = await shop.add('Ramesh K', '9876543210').expect(201);
-
-      expect(body.id).toBe(created.id);
-      expect(body.name).toBe('Ramesh K');
-      await http().get(`/customers/${created.id}`).set(shop.auth).expect(200);
-    });
-
+  describe('adding customers', () => {
     it.each([
-      [{ name: 'R', phone: '9876543210', source: 'manual' }, 'name too short'],
-      [{ name: 'x'.repeat(61), phone: '9876543210', source: 'manual' }, 'name too long'],
-      [{ name: '<b>Ramesh</b>', phone: '9876543210', source: 'manual' }, 'HTML in name'],
-      [{ name: 'Ramesh', phone: '5876543210', source: 'manual' }, 'phone starts with 5'],
-      [{ name: 'Ramesh', phone: '98765', source: 'manual' }, 'short phone'],
-      [{ name: 'Ramesh', phone: '9876543210', source: 'sms' }, 'unknown source'],
-      [{ name: 'Ramesh', phone: '9876543210' }, 'missing source'],
-      [{ name: 'Ramesh', phone: '9876543210', source: 'manual', balance: 500 }, 'extra field'],
-      [{ name: 'Ramesh', phone: '9876543210', source: 'manual', shopId: 'x' }, 'shopId field'],
-    ])('rejects %j (%s)', async (payload, _reason) => {
+      [{ name: 'Ramesh Kumar', phone: '9876543210', source: 'manual' }],
+      [{ name: 'Ramesh Kumar', phone: '9876543210', source: 'contacts', email: 'r@example.com' }],
+    ])('POST /customers does not exist for a shop (%j)', async (payload) => {
       const shop = await newShop();
-      await http().post('/customers').set(shop.auth).send(payload).expect(400);
+      await http().post('/customers').set(shop.auth).send(payload).expect(404);
       expect(await model.countDocuments()).toBe(0);
+    });
+
+    it('a deleted customer stays deleted: nothing can bring it back', async () => {
+      const shop = await newShop();
+      const id = await seed(shop.shopId, { name: 'Ramesh Kumar', phone: '+919876543210' });
+      await http().delete(`/customers/${id}`).set(shop.auth).expect(204);
+      await http()
+        .post('/customers')
+        .set(shop.auth)
+        .send({ name: 'Ramesh K', phone: '9876543210', source: 'manual' })
+        .expect(404);
+      await http().get(`/customers/${id}`).set(shop.auth).expect(404);
     });
   });
 
@@ -269,14 +217,10 @@ describe('/customers', () => {
 
     it('saves, lists and searches names in Indian scripts', async () => {
       const shop = await newShop();
-      const create = (name: string, phone: string) =>
-        http().post('/customers').set(shop.auth).send({ name, phone, source: 'manual' }).expect(201);
-
       // Hindi (conjunct + vowel signs), Tamil (pulli), Bengali, Malayalam (chillu with ZWJ), mixed.
       const names = ['क्षितिज शर्मा', 'ஸ்ரீனிவாசன்', 'শ্রীকান্ত দাস', 'കൃഷ്ണൻ\u200d', 'Gupta जी'];
       for (const [index, name] of names.entries()) {
-        const { body } = await create(name, `+91987654321${index}`);
-        expect(body.name).toBe(name.normalize('NFC'));
+        await seed(shop.shopId, { name: name.normalize('NFC'), phone: `+91987654321${index}` });
       }
 
       const search = async (term: string) =>
@@ -305,13 +249,7 @@ describe('/customers', () => {
       const shop = await newShop();
       // "क़" can be one code point (U+0958) or क + nukta; NFC keeps the second form, so
       // test with Latin é, which NFC always composes.
-      const decomposed = 'Rene\u0301 Store';
-      const { body } = await http()
-        .post('/customers')
-        .set(shop.auth)
-        .send({ name: decomposed, phone: '+919000000001', source: 'manual' })
-        .expect(201);
-      expect(body.name).toBe('Ren\u00e9 Store');
+      await seed(shop.shopId, { name: 'René Store', phone: '+919000000001' });
 
       const found = await http().get('/customers').query({ search: 'rene\u0301' }).set(shop.auth).expect(200);
       expect(found.body.items.map((c: { name: string }) => c.name)).toEqual(['Ren\u00e9 Store']);
@@ -352,51 +290,13 @@ describe('/customers', () => {
   });
 
   describe('optional email', () => {
-    const create = (shop: { auth: Record<string, string> }, email: unknown) =>
-      http()
-        .post('/customers')
-        .set(shop.auth)
-        .send({ name: 'Ramesh Kumar', phone: '9876543210', source: 'manual', email });
-
-    it('stores a trimmed, lowercased email and returns it', async () => {
-      const shop = await newShop();
-      const { body } = await create(shop, '  Ramesh.K@Example.COM ').expect(201);
-      expect(body.email).toBe('ramesh.k@example.com');
-      const { body: fetched } = await http().get(`/customers/${body.id}`).set(shop.auth);
-      expect(fetched.email).toBe('ramesh.k@example.com');
-    });
-
-    it.each([undefined, '', '   '])('treats %j as no email', async (email) => {
-      const shop = await newShop();
-      const { body } = await create(shop, email).expect(201);
-      expect(body.email).toBeNull();
-    });
-
-    it.each([
-      ['not-an-email', 'no @'],
-      ['ramesh@', 'no domain'],
-      [`${'a'.repeat(95)}@x.com`, 'over 100 characters'],
-      ['<b>x</b>@example.com', 'HTML'],
-      [42, 'not a string'],
-    ])('rejects %j (%s)', async (email, _reason) => {
-      const shop = await newShop();
-      await create(shop, email).expect(400);
-      expect(await model.countDocuments()).toBe(0);
-    });
-
-    it('is not unique', async () => {
-      const shop = await newShop();
-      await create(shop, 'family@example.com').expect(201);
-      await http()
-        .post('/customers')
-        .set(shop.auth)
-        .send({ name: 'Sunita Devi', phone: '9000000002', source: 'manual', email: 'family@example.com' })
-        .expect(201);
+    const create = async (shop: { shopId: string }, email: string | null) => ({
+      body: { id: await seed(shop.shopId, { email, name: 'Ramesh Kumar', phone: '+919876543210' }) },
     });
 
     it('can be changed and removed with PATCH, leaving the name alone', async () => {
       const shop = await newShop();
-      const { body: created } = await create(shop, 'old@example.com').expect(201);
+      const { body: created } = await create(shop, 'old@example.com');
       const patch = (body: object) =>
         http().patch(`/customers/${created.id}`).set(shop.auth).send(body);
 
@@ -411,7 +311,7 @@ describe('/customers', () => {
 
     it('PATCH leaves the email unchanged when only the name is sent', async () => {
       const shop = await newShop();
-      const { body: created } = await create(shop, 'keep@example.com').expect(201);
+      const { body: created } = await create(shop, 'keep@example.com');
       const { body } = await http()
         .patch(`/customers/${created.id}`)
         .set(shop.auth)
@@ -422,7 +322,7 @@ describe('/customers', () => {
 
     it('PATCH rejects an invalid email, an empty body and a phone change', async () => {
       const shop = await newShop();
-      const { body: created } = await create(shop, undefined).expect(201);
+      const { body: created } = await create(shop, null);
       const patch = (body: object) =>
         http().patch(`/customers/${created.id}`).set(shop.auth).send(body);
 

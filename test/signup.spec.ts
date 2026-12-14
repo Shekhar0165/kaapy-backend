@@ -21,6 +21,11 @@ import { Shop, ShopDocument, ShopProvider, ShopSchema } from '../src/shop/schema
 import { ShopController } from '../src/shop/shop.controller.js';
 import { ShopService } from '../src/shop/shop.service.js';
 import { GeocodingService } from '../src/geocoding/geocoding.service.js';
+import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import {
+  CustomerAccount,
+  CustomerAccountDocument,
+} from '../src/customer-app/schemas/customer-account.schema.js';
 import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
 
 /**
@@ -28,6 +33,7 @@ import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
  * email index and parallel requests behave as in production.
  */
 describe('email sign-up', () => {
+  let customerAccounts: Model<CustomerAccountDocument>;
   let mongo: MongoMemoryServer;
   let app: INestApplication<Server>;
   let model: Model<ShopDocument>;
@@ -48,6 +54,7 @@ describe('email sign-up', () => {
       imports: [
         MongooseModule.forRoot(mongo.getUri('kaapy-signup')),
         MongooseModule.forFeature([{ name: Shop.name, schema: ShopSchema }]),
+        CustomerAppModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [AuthController, ShopController],
@@ -70,6 +77,7 @@ describe('email sign-up', () => {
     await app.init();
     model = moduleRef.get(getModelToken(Shop.name));
     await model.syncIndexes();
+    customerAccounts = moduleRef.get(getModelToken(CustomerAccount.name));
   }, 120000);
 
   afterAll(async () => {
@@ -79,6 +87,7 @@ describe('email sign-up', () => {
 
   beforeEach(async () => {
     await model.deleteMany({});
+    await customerAccounts.deleteMany({});
     redis.data.clear();
     inbox.length = 0;
     vi.clearAllMocks();
@@ -439,6 +448,24 @@ describe('email sign-up', () => {
     });
   });
 
+
+  describe('shop and customer accounts are separate', () => {
+    const customer = (email: string) => customerAccounts.create({ email, language: 'en' });
+
+    it("a customer account's email can still register and verify a shop", async () => {
+      await customer('ramesh@gmail.com');
+      await register('ramesh@gmail.com').expect(201);
+      await verify('ramesh@gmail.com', lastCode()).expect(201);
+      expect((await shopOf('ramesh@gmail.com'))!.isGmailVerify).toBe(true);
+      expect(await customerAccounts.countDocuments({ email: 'ramesh@gmail.com' })).toBe(1);
+    });
+
+    it("a customer account's email can still create a shop with Google", async () => {
+      await customer('raju@gmail.com');
+      const { body } = await googleSignIn('raju@gmail.com').expect(201);
+      expect(body.isNewShop).toBe(true);
+    });
+  });
 
   describe('language chosen on the first screen', () => {
     it('register stores it on the new shop', async () => {

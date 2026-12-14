@@ -5,20 +5,23 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import {
+  CustomerAccount,
+  CustomerAccountDocument,
+} from '../customer-app/schemas/customer-account.schema.js';
 import { isValidObjectId, Model, Types, type QueryFilter } from 'mongoose';
 import {
-  CreateCustomerDto,
   CustomerListResponseDto,
   CustomerResponseDto,
   CustomerSummaryDto,
   ListCustomersQueryDto,
   UpdateCustomerDto,
 } from './dto/customer.dto.js';
-import { summarizeCustomerBalances } from './customer-summary.js';
+import { receivedFromKaapyOf, SHOP_DUE, shopDueOf, summarizeCustomerBalances } from './customer-summary.js';
+import { creditOf, creditUsed } from '../credit/credit.js';
 import { Customer, CustomerDocument } from './schemas/customer.schema.js';
 
 const DEFAULT_LIMIT = 30;
-const DUPLICATE_KEY_ERROR = 11000;
 
 /** Escapes user input for use inside a RegExp. */
 export function escapeRegex(value: string): string {
@@ -34,46 +37,8 @@ function formatRupees(paise: number): string {
 export class CustomerService {
   constructor(
     @InjectModel(Customer.name) private readonly customerModel: Model<CustomerDocument>,
+    @InjectModel(CustomerAccount.name) private readonly accountModel: Model<CustomerAccountDocument>,
   ) {}
-
-  async create(shopId: string, dto: CreateCustomerDto): Promise<CustomerResponseDto> {
-    const owner = this.shopObjectId(shopId);
-
-    try {
-      const created = await this.customerModel.create({
-        shopId: owner,
-        name: dto.name,
-        phone: dto.phone,
-        email: dto.email ?? null,
-        source: dto.source,
-      });
-      return this.toResponse(created);
-    } catch (error) {
-      if ((error as { code?: number }).code !== DUPLICATE_KEY_ERROR) throw error;
-    }
-
-    // The unique (shopId, phone) index caught a duplicate, even under concurrent requests.
-    const existing = await this.customerModel.findOne({ shopId: owner, phone: dto.phone }).exec();
-    if (!existing) {
-      throw new ConflictException('A customer with this phone number already exists');
-    }
-
-    if (existing.isArchived) {
-      // Deleted customers always have a zero balance; bring them back under the new name.
-      existing.isArchived = false;
-      existing.name = dto.name;
-      existing.email = dto.email ?? null;
-      await existing.save();
-      return this.toResponse(existing);
-    }
-
-    throw new ConflictException({
-      statusCode: 409,
-      code: 'CUSTOMER_EXISTS',
-      message: 'A customer with this phone number already exists',
-      customer: { id: existing.id, name: existing.name },
-    });
-  }
 
   async list(shopId: string, query: ListCustomersQueryDto): Promise<CustomerListResponseDto> {
     const page = query.page ?? 1;
@@ -81,8 +46,9 @@ export class CustomerService {
     const base = this.activeFilter(shopId);
     const filter: QueryFilter<CustomerDocument> = { ...base };
 
-    if (query.filter === 'due') filter.balance = { $gt: 0 };
-    if (query.filter === 'settled') filter.balance = { $lte: 0 };
+    // Due as the shop sees it: Kaapy-paid udhaar it already withdrew counts as received.
+    if (query.filter === 'due') filter.$expr = { $gt: [SHOP_DUE, 0] };
+    if (query.filter === 'settled') filter.$expr = { $lte: [SHOP_DUE, 0] };
 
     if (query.search) {
       const or: QueryFilter<CustomerDocument>[] = [
@@ -108,11 +74,12 @@ export class CustomerService {
       this.summary(shopId),
     ]);
 
-    return { items: docs.map((doc) => this.toResponse(doc)), total, page, limit, summary };
+    const withApp = await this.phonesWithApp(docs.map((doc) => doc.phone));
+    return { items: docs.map((doc) => this.toResponse(doc, withApp)), total, page, limit, summary };
   }
 
   async get(shopId: string, id: string): Promise<CustomerResponseDto> {
-    return this.toResponse(await this.findOwn(shopId, id));
+    return this.respond(await this.findOwn(shopId, id));
   }
 
   async update(shopId: string, id: string, dto: UpdateCustomerDto): Promise<CustomerResponseDto> {
@@ -123,7 +90,7 @@ export class CustomerService {
     if (dto.name !== undefined) customer.name = dto.name;
     if (dto.email !== undefined) customer.email = dto.email;
     await customer.save();
-    return this.toResponse(customer);
+    return this.respond(customer);
   }
 
   async archive(shopId: string, id: string): Promise<void> {
@@ -171,13 +138,38 @@ export class CustomerService {
     return new Types.ObjectId(shopId);
   }
 
-  private toResponse(doc: CustomerDocument): CustomerResponseDto {
+  /** Which of these phone numbers belong to customers signed in to the Kaapy app. */
+  private async phonesWithApp(phones: string[]): Promise<Set<string>> {
+    if (phones.length === 0) return new Set();
+    const accounts = await this.accountModel.find({ phone: { $in: phones } }).select('phone').lean().exec();
+    return new Set(accounts.flatMap((account) => (account.phone ? [account.phone] : [])));
+  }
+
+  /** One customer, with their Kaapy credit (null without a customer account). */
+  private async respond(doc: CustomerDocument): Promise<CustomerResponseDto> {
+    const account = await this.accountModel
+      .findOne({ phone: doc.phone })
+      .select('phone creditLimit creditTermsAcceptedAt creditBlockedAt suspendedAt walletBalance')
+      .lean()
+      .exec();
+    const response = this.toResponse(doc, new Set(account ? [doc.phone] : []));
+    if (!account) return { ...response, credit: null };
+    const { available, status } = creditOf(account, await creditUsed(this.customerModel, doc.phone));
+    // A shop sees only what the customer can spend: not their limit, wallet, or what they owe elsewhere
+    // (a block after a cash-out says they owe Kaapy, so it reads as "on" with what is left).
+    return { ...response, credit: { available, status: status === 'off' ? 'off' : 'on' } };
+  }
+
+  private toResponse(doc: CustomerDocument, withApp: Set<string>): CustomerResponseDto {
     return {
+      hasApp: withApp.has(doc.phone),
       id: doc.id,
       name: doc.name,
       phone: doc.phone,
       email: doc.email ?? null,
       balance: doc.balance,
+      shopDue: shopDueOf(doc),
+      receivedFromKaapy: receivedFromKaapyOf(doc),
       lastEntryAt: doc.lastEntryAt ?? null,
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,

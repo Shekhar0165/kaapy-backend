@@ -2,7 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsBase64,
-  IsEnum,
+  IsIn,
   IsInt,
   IsOptional,
   IsString,
@@ -17,6 +17,7 @@ import { TrimString } from '../../common/validation.js';
 import {
   MAX_AMOUNT_PAISE,
   NOTIFICATION_STATUSES,
+  SHOP_ENTRY_TYPES,
   TransactionType,
 } from '../schemas/transaction.schema.js';
 import type { NotificationStatus } from '../schemas/transaction.schema.js';
@@ -27,8 +28,9 @@ import type { NotificationStatus } from '../schemas/transaction.schema.js';
  * (forbidNonWhitelisted) rejects a request that sends one.
  */
 export class CreateTransactionDto {
-  @ApiProperty({ enum: TransactionType, example: TransactionType.GAVE })
-  @IsEnum(TransactionType)
+  @ApiProperty({ enum: SHOP_ENTRY_TYPES, example: TransactionType.GAVE })
+  // Only what a shop saves itself: interest and kaapy_paid are written by the server.
+  @IsIn(SHOP_ENTRY_TYPES as unknown as string[], { message: 'type must be gave or got' })
   type!: TransactionType;
 
   @ApiProperty({
@@ -79,11 +81,14 @@ export class ListTransactionsQueryDto {
 }
 
 export class EntryNotificationDto {
-  @ApiProperty({ enum: NOTIFICATION_STATUSES, example: 'pending' })
+  @ApiProperty({
+    enum: NOTIFICATION_STATUSES,
+    example: 'pending',
+    description:
+      "How the customer was told about this entry. 'pending' while the server emails them; " +
+      "'skipped' when messages are off or the customer has no email.",
+  })
   status!: NotificationStatus;
-
-  @ApiProperty({ description: 'True once a delivery report arrived for the SMS' })
-  smsDelivered!: boolean;
 }
 
 export class TransactionResponseDto {
@@ -110,6 +115,21 @@ export class TransactionResponseDto {
 
   @ApiProperty({ type: EntryNotificationDto })
   notification!: EntryNotificationDto;
+
+  @ApiPropertyOptional({ example: 6000, description: "Paid into the shop's Kaapy wallet by Kaapy for this entry (paise)" })
+  toShopWallet?: number;
+
+  @ApiPropertyOptional({ example: 6000, description: "Taken back from the shop's Kaapy wallet: cash collected for what Kaapy had paid (paise)" })
+  fromShopWallet?: number;
+
+  @ApiPropertyOptional({ example: '2027-01', description: "Interest entries: the month charged (India calendar)" })
+  interestPeriod?: string;
+
+  @ApiPropertyOptional({ example: 100, description: "Interest entries: the shop's 1% (paise)" })
+  shopShare?: number;
+
+  @ApiPropertyOptional({ example: 100, description: "Interest entries: Kaapy's 1% (paise)" })
+  kaapyShare?: number;
 }
 
 export class CreateTransactionResponseDto {
@@ -118,22 +138,6 @@ export class CreateTransactionResponseDto {
 
   @ApiProperty({ example: 515000, description: "The customer's current balance in paise" })
   balance!: number;
-
-  @ApiProperty({
-    example: 'Sharma General Store: Rs.500 added to your khata (Tea) on 14 Oct 2026, 11:43 AM. Total due: Rs.5,150.',
-    type: String,
-    nullable: true,
-    description:
-      'Notification text built by the server; the app sends exactly this by SMS. ' +
-      "null when the shop turned customer messages off (notification.status is 'skipped').",
-  })
-  messageText!: string | null;
-
-  @ApiProperty({ example: '+919876543210', description: 'Where the app sends the SMS' })
-  customerPhone!: string;
-
-  @ApiProperty({ description: 'Whether an email fallback is possible' })
-  hasEmail!: boolean;
 }
 
 export class TransactionListResponseDto {
@@ -145,4 +149,10 @@ export class TransactionListResponseDto {
 
   @ApiProperty({ example: 515000, description: "The customer's current balance in paise" })
   balance!: number;
+
+  @ApiProperty({ example: 1000, description: "What the customer still owes the shop itself (paise): Kaapy-paid udhaar the shop already withdrew is left out" })
+  shopDue!: number;
+
+  @ApiProperty({ example: 2000, description: "Kaapy-paid udhaar on this khata the shop has already withdrawn (paise): received; the customer owes Kaapy" })
+  receivedFromKaapy!: number;
 }

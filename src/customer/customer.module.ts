@@ -3,6 +3,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { MongooseModule } from '@nestjs/mongoose';
 import { SessionModule } from '../auth/session.module.js';
+import { CustomerAppModelsModule } from '../customer-app/customer-app-models.module.js';
 import { JwtAuthGuard } from '../shop/jwt-auth.guard.js';
 import { CustomerController } from './customer.controller.js';
 import { CustomerService } from './customer.service.js';
@@ -12,6 +13,7 @@ import { Customer, CustomerSchema } from './schemas/customer.schema.js';
   imports: [
     ConfigModule,
     SessionModule,
+    CustomerAppModelsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

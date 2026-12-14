@@ -4,8 +4,8 @@ import type { LanguageCode } from '../common/languages.js';
  * Customer message templates, one full sentence set per language (never glued
  * from fragments). Placeholders: {shop} {amount} {note} {when} {balance}.
  *
- * English stays GSM-7 ("Rs.", plain ASCII). Other languages are Unicode anyway,
- * so they use the ₹ sign; digits are always Latin (0-9).
+ * English stays plain ASCII ("Rs.", GSM-7 safe). Other languages use the ₹
+ * sign; digits are always Latin (0-9).
  *
  * Status: ai-draft. A native speaker must review these before release
  * (see kaapyapp/LANGUAGES.md).
@@ -19,7 +19,7 @@ export interface MessageTemplates {
   due: string;
   advance: string;
   settled: string;
-  /** Email subject for the fallback email. */
+  /** Email subject for the customer email. */
   emailSubject: string;
 }
 

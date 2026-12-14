@@ -1,6 +1,9 @@
-// The one place that builds the customer notification text. Used for both the
-// SMS (sent by the app from the owner's SIM) and the email fallback, so both
-// say exactly the same thing, with the time taken from the stored createdAt.
+// The one place that builds the customer notification text, sent by email
+// by the server, with the time taken from the stored createdAt.
+//
+// The length and character limits below date from when the app also sent this
+// text by SMS. They are kept because they keep the message short and its
+// English version plain ASCII, which reads well in any email client too.
 
 import type { LanguageCode } from '../common/languages.js';
 import { MESSAGE_TEMPLATES } from './notification-templates.js';
@@ -197,7 +200,7 @@ export function buildNotificationMessage(input: NotificationMessageInput): strin
   return message;
 }
 
-/** Subject line for the fallback email, in the message language. */
+/** Subject line for the customer email, in the message language. */
 export function buildEmailSubject(shopName: string, language: LanguageCode = 'en'): string {
   const templates = MESSAGE_TEMPLATES[language] ?? MESSAGE_TEMPLATES.en;
   const shop = (language === 'en' ? toGsm7(shopName) : cleanUnicode(shopName)) || 'Your shop';

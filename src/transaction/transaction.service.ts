@@ -1,18 +1,28 @@
+import { receivedFromKaapyOf, shopDueOf } from '../customer/customer-summary.js';
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
-import { isValidObjectId, Model, Types, type QueryFilter } from 'mongoose';
+import { isValidObjectId, Model, Types, type ClientSession, type QueryFilter } from 'mongoose';
 // Type-only: as a value import, decorator metadata would emit a runtime import of
 // `Connection`, which mongoose's CommonJS build doesn't expose to native ESM.
 // @InjectConnection() resolves the instance by token, not by this type.
 import type { Connection } from 'mongoose';
+import {
+  CustomerAccount,
+  CustomerAccountDocument,
+} from '../customer-app/schemas/customer-account.schema.js';
+import { creditLimitOf, creditStatusOf, creditUsed } from '../credit/credit.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import { languageOf, settingsOf, Shop, ShopDocument } from '../shop/schemas/shop.schema.js';
-import { buildNotificationMessage, resolveMessageLanguage } from './notification-message.js';
+import { resolveMessageLanguage } from './notification-message.js';
+import { NotificationService } from './notification.service.js';
 import {
   CreateTransactionDto,
   CreateTransactionResponseDto,
@@ -21,6 +31,8 @@ import {
   TransactionResponseDto,
 } from './dto/transaction.dto.js';
 import {
+  EntryNotification,
+  HIDDEN_FROM_SHOP,
   Transaction,
   TransactionDocument,
   TransactionType,
@@ -48,12 +60,99 @@ export type CreateResult = CreateTransactionResponseDto & { created: boolean };
 
 @Injectable()
 export class TransactionService {
+  private readonly logger = new Logger(TransactionService.name);
+
   constructor(
     @InjectModel(Transaction.name) private readonly transactionModel: Model<TransactionDocument>,
     @InjectModel(Customer.name) private readonly customerModel: Model<CustomerDocument>,
     @InjectModel(Shop.name) private readonly shopModel: Model<ShopDocument>,
+    @InjectModel(CustomerAccount.name) private readonly accountModel: Model<CustomerAccountDocument>,
     @InjectConnection() private readonly connection: Connection,
+    private readonly notificationService: NotificationService,
   ) {}
+
+  /**
+   * The customer's account for a "You gave" entry, read inside the entry's
+   * transaction. Bumping creditVersion makes two shops saving at once
+   * conflict, so MongoDB retries one of them and it sees the other's entry
+   * (and the other's use of the wallet). Null: no customer account, no limit.
+   */
+  private lockAccount(phone: string, session: ClientSession) {
+    return this.accountModel
+      .findOneAndUpdate({ phone }, { $inc: { creditVersion: 1 } }, { returnDocument: 'after', session })
+      .select('creditLimit creditTermsAcceptedAt creditBlockedAt suspendedAt walletBalance')
+      .lean()
+      .exec();
+  }
+
+  /**
+   * Kaapy credit (see credit/credit.ts): refuses new udhaar for a customer with
+   * the app unless their credit is on (not off, not blocked after a cash-out or
+   * by Kaapy staff) and it stays within their limit across all shops. Runs
+   * inside the entry's transaction, after this shop's balance moved and the
+   * Kaapy wallet paid what it could.
+   */
+  private async checkCredit(
+    account: NonNullable<Awaited<ReturnType<TransactionService['lockAccount']>>>,
+    phone: string,
+    balanceAfter: number,
+    delta: number,
+    session: ClientSession,
+    walletPaid = 0,
+  ): Promise<void> {
+    const usedAfter = await creditUsed(this.customerModel, phone, session);
+    // Only the part of this shop's balance above zero is udhaar (an advance is used up first).
+    const balanceBefore = balanceAfter - delta;
+    const usedBefore = usedAfter - (Math.max(balanceAfter, 0) - Math.max(balanceBefore, 0));
+    if (usedAfter <= usedBefore) return; // only used up an advance (or the wallet paid it)
+
+    const refuse = (code: string, message: string, extra: Record<string, unknown> = {}) =>
+      new HttpException(
+        { code, message, statusCode: HttpStatus.UNPROCESSABLE_ENTITY, ...extra },
+        HttpStatus.UNPROCESSABLE_ENTITY,
+      );
+    const status = creditStatusOf(account);
+    if (status === 'off') {
+      throw refuse('credit_off', "This customer hasn't turned on Kaapy credit in their app yet");
+    }
+    if (status === 'blocked') {
+      // The shop isn't told why (that would say the customer owes Kaapy): only that they can spend nothing more.
+      throw refuse('credit_limit', 'This customer can spend only 0 rupees right now', { available: walletPaid });
+    }
+    const limit = creditLimitOf(account);
+    if (usedAfter > limit) {
+      // What they can spend in all: credit left plus their Kaapy wallet (this entry's use of it is rolled back).
+      const available = Math.max(0, limit - usedBefore) + walletPaid;
+      throw refuse('credit_limit', `This customer can spend only ${available / 100} rupees right now`, { available });
+    }
+  }
+
+  /**
+   * Takes `amount` from the customer's Kaapy wallet for this khata: the khata's
+   * balance goes down and the money goes into the shop's Kaapy balance, where
+   * it shows to the shop as due until withdrawn. Returns the khata's new balance.
+   */
+  private async payFromWallet(
+    accountId: Types.ObjectId,
+    shop: Types.ObjectId,
+    customer: Types.ObjectId,
+    amount: number,
+    session: ClientSession,
+  ): Promise<number> {
+    const taken = await this.accountModel
+      .updateOne({ _id: accountId, walletBalance: { $gte: amount } }, { $inc: { walletBalance: -amount } }, { session })
+      .exec();
+    if (taken.modifiedCount !== 1) throw new ConflictException('The Kaapy wallet changed; please try again');
+    const khata = await this.customerModel
+      .findOneAndUpdate(
+        { _id: customer },
+        { $inc: { balance: -amount, walletUnsettled: amount } },
+        { returnDocument: 'after', session },
+      )
+      .exec();
+    await this.shopModel.updateOne({ _id: shop }, { $inc: { payoutBalance: amount } }, { session }).exec();
+    return khata!.balance;
+  }
 
   /**
    * Saves one entry and moves the customer's balance in a single MongoDB
@@ -72,14 +171,6 @@ export class TransactionService {
     // Message settings are read here, on the server, when the entry is saved.
     const shopDoc = await this.shopModel.findById(shop).select('language settings').lean().exec();
     const settings = settingsOf(shopDoc);
-    const notification = settings.notifyCustomers
-      ? {
-          status: 'pending' as const,
-          language: resolveMessageLanguage(settings.messageLanguage, languageOf(shopDoc)),
-          includeNote: settings.includeNote,
-          emailFallback: settings.emailFallback,
-        }
-      : { status: 'skipped' as const };
     let saved: { entry: TransactionDocument; balance: number } | undefined;
 
     try {
@@ -94,6 +185,84 @@ export class TransactionService {
           .exec();
         if (!updated) throw new NotFoundException('Customer not found');
 
+        let hasApp: boolean;
+        let finalBalance = updated.balance;
+        let walletPaid = 0;
+        let toShopWallet = 0;
+        let fromShopWallet = 0;
+        if (dto.type === TransactionType.GAVE) {
+          const account = await this.lockAccount(updated.phone, session);
+          hasApp = account !== null;
+          if (account) {
+            // Their Kaapy wallet pays this udhaar first (not the part that only used up an advance).
+            const udhaar = Math.max(updated.balance, 0) - Math.max(updated.balance - delta, 0);
+            walletPaid = Math.min(account.walletBalance ?? 0, udhaar);
+            if (walletPaid > 0) {
+              finalBalance = await this.payFromWallet(account._id, shop, customer, walletPaid, session);
+            }
+            // Udhaar for a customer with the app: what the wallet didn't pay stays within their Kaapy credit.
+            await this.checkCredit(account, updated.phone, finalBalance, delta - walletPaid, session, walletPaid);
+            // That Kaapy-credit part is paid into the shop's Kaapy wallet now; the customer owes it on this khata.
+            toShopWallet = Math.max(finalBalance, 0) - Math.max(updated.balance - delta, 0);
+            if (toShopWallet > 0) {
+              await this.shopModel.updateOne({ _id: shop }, { $inc: { payoutBalance: toShopWallet } }, { session }).exec();
+              // Shown to the shop as due until it withdraws the money.
+              await this.customerModel
+                .updateOne({ _id: customer }, { $inc: { kaapyFunded: toShopWallet, shopUnsettled: toShopWallet } }, { session })
+                .exec();
+            } else {
+              toShopWallet = 0;
+            }
+          }
+        } else {
+          hasApp = (await this.accountModel.exists({ phone: updated.phone }).session(session).exec()) !== null;
+          // Cash for what Kaapy already paid the shop: the shop keeps the cash, Kaapy takes as much back from its wallet.
+          fromShopWallet = Math.min(dto.amount, updated.kaapyFunded ?? 0);
+          if (fromShopWallet > 0) {
+            await this.shopModel.updateOne({ _id: shop }, { $inc: { payoutBalance: -fromShopWallet } }, { session }).exec();
+            // The cash settles the shop's own not-yet-withdrawn part first. What Kaapy takes back
+            // beyond that comes out of wallet-paid udhaar still in the shop's wallet: no longer due.
+            await this.customerModel
+              .updateOne(
+                { _id: customer },
+                [
+                  {
+                    $set: {
+                      kaapyFunded: { $subtract: [{ $ifNull: ['$kaapyFunded', 0] }, fromShopWallet] },
+                      shopUnsettled: { $max: [0, { $subtract: [{ $ifNull: ['$shopUnsettled', 0] }, fromShopWallet] }] },
+                      walletUnsettled: {
+                        $max: [
+                          0,
+                          {
+                            $subtract: [
+                              { $ifNull: ['$walletUnsettled', 0] },
+                              { $max: [0, { $subtract: [fromShopWallet, { $ifNull: ['$shopUnsettled', 0] }] }] },
+                            ],
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+                { session, updatePipeline: true },
+              )
+              .exec();
+          }
+        }
+
+        // Customers are told in the Kaapy app (if they signed in with this
+        // phone number) or else by email. With messages off, or neither the app
+        // nor an email for this customer, nothing will be sent: 'skipped'.
+        const reachable = settings.notifyCustomers && (Boolean(updated.email) || hasApp);
+        const notification: Partial<EntryNotification> =
+          reachable
+            ? {
+                status: 'pending',
+                language: resolveMessageLanguage(settings.messageLanguage, languageOf(shopDoc)),
+                includeNote: settings.includeNote,
+              }
+            : { status: 'skipped' };
+
         const [entry] = await this.transactionModel.create(
           [
             {
@@ -106,11 +275,30 @@ export class TransactionService {
               createdAt: now,
               clientRequestId: dto.clientRequestId,
               notification,
+              ...(toShopWallet > 0 ? { toShopWallet } : {}),
+              ...(fromShopWallet > 0 ? { fromShopWallet } : {}),
             },
           ],
           { session },
         );
-        saved = { entry, balance: updated.balance };
+        if (walletPaid > 0) {
+          await this.transactionModel.create(
+            [
+              {
+                amount: walletPaid,
+                balanceAfter: finalBalance,
+                clientRequestId: `wallet:${dto.clientRequestId}`,
+                createdAt: now,
+                customerId: customer,
+                notification: { status: 'skipped' },
+                shopId: shop,
+                type: TransactionType.WALLET_PAID,
+              },
+            ],
+            { session },
+          );
+        }
+        saved = { entry, balance: finalBalance };
       });
     } catch (error) {
       // The same request raced itself (double tap): the other copy won. Its
@@ -123,10 +311,16 @@ export class TransactionService {
     }
 
     if (!saved) throw new Error('Transaction finished without saving');
+    if (saved.entry.notification?.status === 'pending') {
+      // In the background: saving never waits for the push or email. Only a
+      // newly created entry gets here, so a retried request never notifies twice.
+      void this.notificationService
+        .sendEntryNotification(shop, saved.entry._id)
+        .catch(() => this.logger.warn('Entry notification could not be started'));
+    }
     return {
       transaction: this.toResponse(saved.entry),
       balance: saved.balance,
-      ...(await this.notificationInfo(shop, saved.entry)),
       created: true,
     };
   }
@@ -140,7 +334,7 @@ export class TransactionService {
     const customer = await this.findOwnCustomer(shop, this.customerObjectId(customerId));
     const limit = query.limit ?? DEFAULT_LIMIT;
 
-    const filter: QueryFilter<TransactionDocument> = { shopId: shop, customerId: customer._id };
+    const filter: QueryFilter<TransactionDocument> = { shopId: shop, customerId: customer._id, type: HIDDEN_FROM_SHOP };
     if (query.cursor) {
       const { createdAt, id } = decodeCursor(query.cursor);
       filter.$or = [{ createdAt: { $lt: createdAt } }, { createdAt, _id: { $lt: id } }];
@@ -158,6 +352,8 @@ export class TransactionService {
       items: page.map((doc) => this.toResponse(doc)),
       nextCursor: docs.length > limit && last ? encodeCursor(last) : null,
       balance: customer.balance,
+      shopDue: shopDueOf(customer),
+      receivedFromKaapy: receivedFromKaapyOf(customer),
     };
   }
 
@@ -179,37 +375,7 @@ export class TransactionService {
     return {
       transaction: this.toResponse(existing),
       balance: current?.balance ?? existing.balanceAfter,
-      ...(await this.notificationInfo(shop, existing)),
       created: false,
-    };
-  }
-
-  /**
-   * What the app needs to notify the customer: the server-built text (same as
-   * the email fallback would use), the phone to text, and whether email exists.
-   */
-  private async notificationInfo(shop: Types.ObjectId, entry: TransactionDocument) {
-    const [customer, shopDoc] = await Promise.all([
-      this.customerModel.findOne({ _id: entry.customerId, shopId: shop }).select('phone email').lean().exec(),
-      this.shopModel.findById(shop).select('shopName').lean().exec(),
-    ]);
-    // Messages turned off for this entry: nothing for the app to send.
-    const skipped = entry.notification?.status === 'skipped';
-    return {
-      messageText: skipped
-        ? null
-        : buildNotificationMessage({
-            amount: entry.amount,
-            balanceAfter: entry.balanceAfter,
-            createdAt: entry.createdAt,
-            includeNote: entry.notification?.includeNote ?? true,
-            language: entry.notification?.language ?? 'en',
-            note: entry.note,
-            shopName: shopDoc?.shopName ?? 'Your shop',
-            type: entry.type,
-          }),
-      customerPhone: customer?.phone ?? '',
-      hasEmail: Boolean(customer?.email),
     };
   }
 
@@ -217,7 +383,7 @@ export class TransactionService {
   private async findOwnCustomer(shop: Types.ObjectId, customer: Types.ObjectId) {
     const found = await this.customerModel
       .findOne({ _id: customer, shopId: shop, isArchived: false })
-      .select('balance')
+      .select('balance kaapyFunded shopUnsettled walletUnsettled')
       .lean()
       .exec();
     if (!found) throw new NotFoundException('Customer not found');
@@ -241,8 +407,12 @@ export class TransactionService {
       notification: {
         // Entries saved before notifications existed have none: report 'unknown'.
         status: doc.notification?.status ?? 'unknown',
-        smsDelivered: doc.notification?.smsDelivered ?? false,
       },
+      ...(doc.type === TransactionType.INTEREST
+        ? { interestPeriod: doc.interestPeriod, kaapyShare: doc.kaapyShare, shopShare: doc.shopShare }
+        : {}),
+      ...(doc.toShopWallet ? { toShopWallet: doc.toShopWallet } : {}),
+      ...(doc.fromShopWallet ? { fromShopWallet: doc.fromShopWallet } : {}),
     };
   }
 }

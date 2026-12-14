@@ -32,7 +32,7 @@ export class JwtAuthGuard implements CanActivate {
       throw new UnauthorizedException('Bearer token is required');
     }
 
-    let payload: Partial<AccessTokenPayload> & { type?: string };
+    let payload: Partial<AccessTokenPayload> & { type?: string; role?: string };
     try {
       payload = await this.jwtService.verifyAsync(token);
     } catch {
@@ -40,7 +40,8 @@ export class JwtAuthGuard implements CanActivate {
     }
 
     // Refresh tokens are signed with the same secret; they must never act as access tokens.
-    if (payload.type !== 'access' || !payload.sub) {
+    // Customer-app tokens (role 'customer') never open shop routes.
+    if (payload.type !== 'access' || !payload.sub || payload.role === 'customer') {
       throw new UnauthorizedException('Invalid or expired token');
     }
 

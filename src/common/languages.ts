@@ -18,7 +18,7 @@ export const ENABLED_LANGUAGES = [
 ] as const;
 export type LanguageCode = (typeof ENABLED_LANGUAGES)[number];
 
-/** 'en': customer messages always in English (GSM-7, cheapest). 'app': in the shop's language. */
+/** 'en': customer messages always in English. 'app': in the shop's language. */
 export const MESSAGE_LANGUAGES = ['en', 'app'] as const;
 export type MessageLanguage = (typeof MESSAGE_LANGUAGES)[number];
 

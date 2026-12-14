@@ -1,13 +1,117 @@
-import { Model, Types } from 'mongoose';
+import { type ClientSession, Model, Types } from 'mongoose';
 import type { CustomerDocument } from './schemas/customer.schema.js';
 
 export interface CustomerBalanceSummary {
-  /** Sum of positive balances (paise): what customers owe the shop. */
+  /**
+   * What customers still owe the shop itself (paise): positive balances minus
+   * what Kaapy already paid into the shop's wallet for them (that part is owed
+   * to Kaapy now, not to the shop).
+   */
   totalDue: number;
   /** Sum of |negative balances| (paise): paid in advance. Never netted against totalDue. */
   totalAdvance: number;
   customersWithDue: number;
   totalCustomers: number;
+}
+
+/**
+ * A khata's due as its shop sees it: the balance, minus what Kaapy paid the
+ * shop for it and the shop already withdrew (never below 0), plus udhaar the
+ * customer's Kaapy wallet paid that the shop hasn't withdrawn yet. All udhaar
+ * paid into the shop's Kaapy wallet (by Kaapy credit or the customer's wallet)
+ * stays due until it is withdrawn.
+ */
+export const SHOP_DUE = {
+  $add: [
+    {
+      $max: [
+        0,
+        {
+          $add: [
+            { $subtract: ['$balance', { $ifNull: ['$kaapyFunded', 0] }] },
+            { $ifNull: ['$shopUnsettled', 0] },
+          ],
+        },
+      ],
+    },
+    { $ifNull: ['$walletUnsettled', 0] },
+  ],
+};
+
+/** The same, for one khata already loaded. */
+export function shopDueOf(doc: {
+  balance: number;
+  kaapyFunded?: number;
+  shopUnsettled?: number;
+  walletUnsettled?: number;
+}): number {
+  return Math.max(0, doc.balance - (doc.kaapyFunded ?? 0) + (doc.shopUnsettled ?? 0)) + (doc.walletUnsettled ?? 0);
+}
+
+/** One khata's part of a withdrawal: Kaapy-credit udhaar (amount) and wallet-paid udhaar (wallet) it settled. */
+export interface SettledPart {
+  customerId: Types.ObjectId;
+  amount: number;
+  wallet?: number;
+}
+
+/** What Kaapy paid the shop for this khata that the shop has already withdrawn (paise). */
+export function receivedFromKaapyOf(doc: { kaapyFunded?: number; shopUnsettled?: number }): number {
+  return Math.max(0, (doc.kaapyFunded ?? 0) - (doc.shopUnsettled ?? 0));
+}
+
+/**
+ * A withdrawal settles the shop's not-yet-withdrawn udhaar paid into its Kaapy
+ * wallet (Kaapy credit first, then the customer's wallet, per khata), oldest
+ * khata first. Returns what it settled where, so a failed withdrawal can undo it.
+ */
+export async function settleShopUnsettled(
+  customerModel: Model<CustomerDocument>,
+  shopId: Types.ObjectId,
+  amount: number,
+  session: ClientSession,
+): Promise<SettledPart[]> {
+  const settled: SettledPart[] = [];
+  let left = amount;
+  const khatas = await customerModel
+    .find({ shopId, $or: [{ shopUnsettled: { $gt: 0 } }, { walletUnsettled: { $gt: 0 } }] })
+    .sort({ lastEntryAt: 1, _id: 1 })
+    .select('shopUnsettled walletUnsettled')
+    .session(session)
+    .lean()
+    .exec();
+  for (const khata of khatas) {
+    if (left <= 0) break;
+    const take = Math.min(left, khata.shopUnsettled ?? 0);
+    const wallet = Math.min(left - take, khata.walletUnsettled ?? 0);
+    await customerModel
+      .updateOne({ _id: khata._id }, { $inc: { shopUnsettled: -take, walletUnsettled: -wallet } }, { session })
+      .exec();
+    settled.push({ amount: take, customerId: khata._id, ...(wallet > 0 ? { wallet } : {}) });
+    left -= take + wallet;
+  }
+  return settled;
+}
+
+/**
+ * After a customer's online payment lowered this khata's balance (and its
+ * kaapyFunded by what went to Kaapy): the shop sees no change. Its due stays
+ * the same until it withdraws, so the Kaapy-credit part it hasn't withdrawn
+ * moves to walletUnsettled (customer no longer owes it, the money is still in
+ * the shop's Kaapy wallet), and so does `toShop`, what the payment put into
+ * the shop's Kaapy wallet.
+ */
+export function keepShopDueAfterOnlinePayment(toShop: number) {
+  const unsettled = { $ifNull: ['$shopUnsettled', 0] };
+  const capped = { $min: [unsettled, { $ifNull: ['$kaapyFunded', 0] }] };
+  return [
+    {
+      $set: {
+        shopUnsettled: capped,
+        walletUnsettled: { $add: [{ $ifNull: ['$walletUnsettled', 0] }, toShop, { $subtract: [unsettled, capped] }] },
+      },
+    },
+  ];
 }
 
 /**
@@ -22,14 +126,15 @@ export async function summarizeCustomerBalances(
   const [row] = await customerModel
     .aggregate<CustomerBalanceSummary>([
       { $match: { shopId, isArchived: false } },
+      { $addFields: { dueToShop: SHOP_DUE } },
       {
         $group: {
           _id: null,
-          totalDue: { $sum: { $cond: [{ $gt: ['$balance', 0] }, '$balance', 0] } },
+          totalDue: { $sum: '$dueToShop' },
           totalAdvance: {
             $sum: { $cond: [{ $lt: ['$balance', 0] }, { $multiply: ['$balance', -1] }, 0] },
           },
-          customersWithDue: { $sum: { $cond: [{ $gt: ['$balance', 0] }, 1, 0] } },
+          customersWithDue: { $sum: { $cond: [{ $gt: ['$dueToShop', 0] }, 1, 0] } },
           totalCustomers: { $sum: 1 },
         },
       },

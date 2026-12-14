@@ -6,7 +6,6 @@ import {
   HttpCode,
   Param,
   Patch,
-  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -14,7 +13,6 @@ import {
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiConflictResponse,
-  ApiCreatedResponse,
   ApiNoContentResponse,
   ApiNotFoundResponse,
   ApiOkResponse,
@@ -27,16 +25,17 @@ import { JwtAuthGuard } from '../shop/jwt-auth.guard.js';
 import { CustomerService } from './customer.service.js';
 import {
   BalanceNotZeroErrorDto,
-  CreateCustomerDto,
   CustomerListResponseDto,
   CustomerResponseDto,
-  DuplicateCustomerErrorDto,
   ListCustomersQueryDto,
   UpdateCustomerDto,
 } from './dto/customer.dto.js';
 
 // The shop always comes from the access token; customers of other shops are
 // indistinguishable from missing ones (404).
+//
+// Shops can't add customers: there is no POST route. They read, rename and
+// delete the customers that already exist.
 @ApiTags('customers')
 @ApiBearerAuth('access-token')
 @ApiUnauthorizedResponse({ description: 'Missing, invalid, expired or revoked access token' })
@@ -44,21 +43,6 @@ import {
 @Controller('customers')
 export class CustomerController {
   constructor(private readonly customerService: CustomerService) {}
-
-  @Post()
-  @ApiOperation({
-    summary: 'Add a customer',
-    description: 'Re-adding the phone of a deleted customer restores that customer.',
-  })
-  @ApiCreatedResponse({ type: CustomerResponseDto })
-  @ApiBadRequestResponse({ description: 'Invalid name or phone, or unknown fields' })
-  @ApiConflictResponse({ type: DuplicateCustomerErrorDto, description: 'Phone already used' })
-  create(
-    @CurrentShopId() shopId: string,
-    @Body() dto: CreateCustomerDto,
-  ): Promise<CustomerResponseDto> {
-    return this.customerService.create(shopId, dto);
-  }
 
   @Get()
   @ApiOperation({ summary: "List the shop's customers, most recently active first" })

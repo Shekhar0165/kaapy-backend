@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
+import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { Model, Types } from 'mongoose';
@@ -76,6 +77,7 @@ describe('/reports/balance', () => {
           { name: Customer.name, schema: CustomerSchema },
           { name: Transaction.name, schema: TransactionSchema },
         ]),
+        CustomerAppModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [ReportsController, CustomerController],

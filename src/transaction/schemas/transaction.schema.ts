@@ -9,57 +9,65 @@ export enum TransactionType {
   GAVE = 'gave',
   /** The shop received money: the customer's balance goes down. */
   GOT = 'got',
+  /**
+   * Kaapy credit interest, added by the server on the 1st of each month
+   * (2% of what was owed at 00:00 IST that day; 1% for the shop, 1% for Kaapy).
+   * Balance goes up. Never sent by a client.
+   */
+  INTEREST = 'interest',
+  /**
+   * The shop cashed out: Kaapy paid the shop what this customer owed and took
+   * the debt over. Balance goes down to zero. Never sent by a client.
+   */
+  KAAPY_PAID = 'kaapy_paid',
+  /**
+   * The customer paid this due online to Kaapy (Razorpay); the money went into
+   * the shop's Kaapy balance. Balance goes down. Never sent by a client.
+   */
+  PAID_ONLINE = 'paid_online',
+  /**
+   * Paid automatically from the customer's Kaapy wallet right after a "You
+   * gave" entry; the money went into the shop's Kaapy balance. Balance goes down.
+   */
+  WALLET_PAID = 'wallet_paid',
 }
+
+/**
+ * Entries the shop app never shows (ledger, history, reports): a customer's
+ * online payment changes nothing the shop sees, its due stays until it withdraws.
+ */
+export const HIDDEN_FROM_SHOP = { $ne: TransactionType.PAID_ONLINE } as const;
+
+/** Entry types that move money into the shop's Kaapy balance (withdrawable). */
+export const SHOP_BALANCE_TYPES = [TransactionType.PAID_ONLINE, TransactionType.WALLET_PAID] as const;
+
+/** The entries a shop can save itself; the others are written by the server. */
+export const SHOP_ENTRY_TYPES = [TransactionType.GAVE, TransactionType.GOT] as const;
 
 /** 1,00,00,000 rupees in paise. */
 export const MAX_AMOUNT_PAISE = 1_000_000_000;
 
 export const NOTIFICATION_STATUSES = [
+  /** The server is telling the customer right now (Kaapy app or email). */
   'pending',
+  /** In the customer's Kaapy app notification list (pushSent says whether the push went out). */
+  'app_sent',
+  /** Only on entries saved while the app still sent SMS; kept so they still read correctly. */
   'sms_sent',
   'email_sent',
   'not_delivered',
   'unknown',
-  /** The shop turned customer messages off; nothing was or will be sent. */
+  /** Nothing was or will be sent: messages are off, or the customer has neither the app nor an email. */
   'skipped',
 ] as const;
 export type NotificationStatus = (typeof NOTIFICATION_STATUSES)[number];
 
-export const SMS_RESULTS = [
-  'sent',
-  'no_sim',
-  'permission_denied',
-  'no_service',
-  'radio_off',
-  'generic_failure',
-  'timeout',
-  'unsupported_platform',
-  'unknown',
-  'limit_exceeded',
-  'invalid_number',
-  'sim_not_ready',
-] as const;
-export type SmsResult = (typeof SMS_RESULTS)[number];
-
+// Entries saved while the app sent SMS also hold smsResult, smsErrorCode,
+// smsDelivered and emailFallback here. Nothing reads them any more.
 @Schema({ _id: false })
 export class EntryNotification {
   @Prop({ type: String, enum: NOTIFICATION_STATUSES, required: true, default: 'pending' })
   status!: NotificationStatus;
-
-  /** What the app reported for its SMS attempt; set once (it is the claim marker). */
-  @Prop({ type: String, enum: SMS_RESULTS, default: null })
-  smsResult!: SmsResult | null;
-
-  /**
-   * Raw code from the phone: the Android SmsManager result code, or one of
-   * Kaapy's own pre-send check codes (900-999). Diagnostics only.
-   */
-  @Prop({ type: Number, default: null })
-  smsErrorCode!: number | null;
-
-  /** Set only if a delivery report arrives after the SMS was sent. */
-  @Prop({ type: Boolean })
-  smsDelivered?: boolean;
 
   @Prop({ type: Boolean, default: false })
   emailSent!: boolean;
@@ -68,20 +76,21 @@ export class EntryNotification {
   @Prop({ type: String, default: null })
   emailError!: string | null;
 
+  /** A push notification reached at least one of the customer's phones. */
+  @Prop({ type: Boolean, default: false })
+  pushSent!: boolean;
+
   @Prop({ type: Date, default: () => new Date() })
   updatedAt!: Date;
 
-  // The shop's message settings when the entry was saved, so the SMS text, any
-  // later email fallback and a replay all follow the same choices. Read on the
-  // server, never from the client. Missing on older entries (English, note, email).
+  // The shop's message settings when the entry was saved, so the email follows
+  // the choices made then. Read on the server, never from the client. Missing
+  // on older entries (English, with the note).
   @Prop({ type: String, enum: ENABLED_LANGUAGES })
   language?: LanguageCode;
 
   @Prop({ type: Boolean })
   includeNote?: boolean;
-
-  @Prop({ type: Boolean })
-  emailFallback?: boolean;
 }
 
 export const EntryNotificationSchema = SchemaFactory.createForClass(EntryNotification);
@@ -132,6 +141,34 @@ export class Transaction {
   @Prop({ type: String, required: true, immutable: true })
   clientRequestId!: string;
 
+  /** Interest entries: the month charged, 'YYYY-MM' (India calendar). */
+  @Prop({ type: String, default: undefined, immutable: true })
+  interestPeriod?: string;
+
+  /** Interest entries: the shop's 1% (paise). */
+  @Prop({ type: Number, default: undefined, immutable: true })
+  shopShare?: number;
+
+  /** Interest entries: Kaapy's 1% (paise), owed by the shop to Kaapy once the customer pays. */
+  @Prop({ type: Number, default: undefined, immutable: true })
+  kaapyShare?: number;
+
+  /** kaapy_paid entries: the cash-out that paid this khata off. */
+  @Prop({ type: Types.ObjectId, default: undefined, immutable: true })
+  cashOutId?: Types.ObjectId;
+
+  /** gave / interest entries: paid into the shop's Kaapy wallet at once (paise). */
+  @Prop({ type: Number, default: undefined, immutable: true })
+  toShopWallet?: number;
+
+  /** got entries: taken back from the shop's Kaapy wallet, as Kaapy had already paid that much (paise). */
+  @Prop({ type: Number, default: undefined, immutable: true })
+  fromShopWallet?: number;
+
+  /** paid_online entries: the online payment that paid this due. */
+  @Prop({ type: Types.ObjectId, default: undefined, immutable: true })
+  paymentId?: Types.ObjectId;
+
   /** Customer notification state: the only part of an entry that may change. */
   @Prop({ type: EntryNotificationSchema, default: () => ({}) })
   notification!: EntryNotification;
@@ -145,6 +182,9 @@ TransactionSchema.index({ shopId: 1, clientRequestId: 1 }, { unique: true });
 TransactionSchema.index({ shopId: 1, customerId: 1, createdAt: -1, _id: -1 });
 // Serves the Balance report: period totals (shopId + createdAt range) and the shop's recent entries.
 TransactionSchema.index({ shopId: 1, createdAt: -1, _id: -1 });
+
+// Kaapy's 1% from interest, summed per shop (fees the shop owes Kaapy).
+TransactionSchema.index({ shopId: 1, type: 1 }, { partialFilterExpression: { type: 'interest' } });
 
 // Notification state; also used by the 24h cleanup of stale "pending" entries.
 TransactionSchema.index({ 'notification.status': 1, createdAt: 1 });

@@ -2,13 +2,11 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   IsEmail,
-  IsEnum,
   IsIn,
   IsInt,
   IsOptional,
   IsString,
   Length,
-  Matches,
   Max,
   MaxLength,
   Min,
@@ -16,52 +14,9 @@ import {
 } from 'class-validator';
 import { NoHtml } from '../../common/validators/no-html.validator.js';
 import { TrimString } from '../../common/validation.js';
-import { normalizeIndianMobile } from '../phone.js';
-import { CustomerSource } from '../schemas/customer.schema.js';
-
-const E164_INDIAN_MOBILE = /^\+91[6-9]\d{9}$/;
 
 export const CUSTOMER_FILTERS = ['all', 'due', 'settled'] as const;
 export type CustomerFilter = (typeof CUSTOMER_FILTERS)[number];
-
-class CustomerNameDto {
-  @ApiProperty({ example: 'Ramesh Kumar', minLength: 2, maxLength: 60 })
-  @TrimString()
-  @IsString()
-  @Length(2, 60)
-  @NoHtml()
-  name!: string;
-}
-
-export class CreateCustomerDto extends CustomerNameDto {
-  @ApiProperty({
-    example: '98765 43210',
-    description:
-      'Indian mobile number. Accepts +91, 91, 0091 or 0 prefixes, spaces and dashes; stored as +91XXXXXXXXXX.',
-  })
-  // Normalize first; an invalid number is left as-is so the check below rejects it.
-  @Transform(({ value }: { value: unknown }) => normalizeIndianMobile(value) ?? value)
-  @IsString()
-  @Matches(E164_INDIAN_MOBILE, {
-    message: 'phone must be a 10-digit Indian mobile number starting with 6, 7, 8 or 9',
-  })
-  phone!: string;
-
-  @ApiProperty({ enum: CustomerSource, example: CustomerSource.MANUAL })
-  @IsEnum(CustomerSource)
-  source!: CustomerSource;
-
-  @ApiPropertyOptional({ example: 'ramesh@example.com', maxLength: 100 })
-  // Trimmed and lowercased; an empty string means "no email".
-  @Transform(({ value }: { value: unknown }) =>
-    typeof value === 'string' ? value.trim().toLowerCase() || undefined : value,
-  )
-  @IsOptional()
-  @IsEmail({}, { message: 'email must be a valid email address' })
-  @MaxLength(100)
-  @NoHtml()
-  email?: string;
-}
 
 export class UpdateCustomerDto {
   @ApiPropertyOptional({ example: 'Ramesh Kumar', minLength: 2, maxLength: 60 })
@@ -120,6 +75,19 @@ export class ListCustomersQueryDto {
   limit?: number;
 }
 
+/** What a shop sees of a customer's Kaapy credit: never what they owe at other shops. */
+/**
+ * What a shop may know about a customer's Kaapy credit: only what they can
+ * spend now. Never their limit, wallet, or what they owe other shops or Kaapy.
+ */
+export class ShopCustomerCreditDto {
+  @ApiProperty({ example: 4000, description: 'What they can spend on udhaar now, in paise' })
+  available!: number;
+
+  @ApiProperty({ enum: ['off', 'on'], description: "off: the customer hasn't turned on Kaapy credit yet" })
+  status!: 'off' | 'on';
+}
+
 export class CustomerResponseDto {
   @ApiProperty({ example: '6710c0ffee0000000000abcd' })
   id!: string;
@@ -139,8 +107,29 @@ export class CustomerResponseDto {
   })
   balance!: number;
 
+  @ApiProperty({ example: 1000, description: "What the customer still owes the shop itself (paise): Kaapy-paid udhaar the shop already withdrew is left out" })
+  shopDue!: number;
+
+  @ApiProperty({ example: 2000, description: "Kaapy-paid udhaar on this khata the shop has already withdrawn (paise): received; the customer owes Kaapy" })
+  receivedFromKaapy!: number;
+
   @ApiProperty({ type: String, format: 'date-time', nullable: true })
   lastEntryAt!: Date | null;
+
+  @ApiProperty({
+    example: false,
+    description: 'The customer signed in to the Kaapy app with this phone number, so entries reach them there',
+  })
+  hasApp!: boolean;
+
+  @ApiPropertyOptional({
+    type: ShopCustomerCreditDto,
+    nullable: true,
+    description:
+      "Only on GET/PATCH /customers/:id. The customer's Kaapy credit (one limit across all shops): " +
+      'null when they have no customer account (no limit)',
+  })
+  credit?: ShopCustomerCreditDto | null;
 
   @ApiProperty({ type: String, format: 'date-time' })
   createdAt!: Date;
@@ -178,20 +167,6 @@ export class CustomerListResponseDto {
     description: "Covers all of the shop's customers, regardless of search, filter and page",
   })
   summary!: CustomerSummaryDto;
-}
-
-export class DuplicateCustomerErrorDto {
-  @ApiProperty({ example: 409 })
-  statusCode!: number;
-
-  @ApiProperty({ example: 'CUSTOMER_EXISTS' })
-  code!: string;
-
-  @ApiProperty({ example: 'A customer with this phone number already exists' })
-  message!: string;
-
-  @ApiProperty({ example: { id: '6710c0ffee0000000000abcd', name: 'Ramesh Kumar' } })
-  customer!: { id: string; name: string };
 }
 
 export class BalanceNotZeroErrorDto {

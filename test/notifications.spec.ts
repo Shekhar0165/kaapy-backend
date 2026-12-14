@@ -1,15 +1,16 @@
 import type { Server } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { INestApplication, Logger } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { getModelToken, MongooseModule } from '@nestjs/mongoose';
+import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { FirebaseService } from '../src/firebase/firebase.service.js';
 import { Test } from '@nestjs/testing';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { Model, Types } from 'mongoose';
 import request from 'supertest';
 import { SessionService } from '../src/auth/session.service.js';
+import type { LanguageCode } from '../src/common/languages.js';
 import { createValidationPipe } from '../src/common/validation.js';
 import { Customer, CustomerDocument, CustomerSchema } from '../src/customer/schemas/customer.schema.js';
 import { RedisService } from '../src/redis/redis.service.js';
@@ -25,20 +26,28 @@ import {
   NotificationEmailService,
   type ResendLike,
 } from '../src/transaction/notification-email.service.js';
-import { NotificationController } from '../src/transaction/notification.controller.js';
 import {
   MAX_EMAILS_PER_CUSTOMER_PER_DAY,
   MAX_EMAILS_PER_SHOP_PER_DAY,
   NotificationService,
 } from '../src/transaction/notification.service.js';
 import {
-  SMS_RESULTS,
   Transaction,
   TransactionDocument,
   TransactionSchema,
+  TransactionType,
 } from '../src/transaction/schemas/transaction.schema.js';
 import { TransactionController } from '../src/transaction/transaction.controller.js';
 import { TransactionService } from '../src/transaction/transaction.service.js';
+import {
+  CustomerAccount,
+  CustomerAccountDocument,
+} from '../src/customer-app/schemas/customer-account.schema.js';
+import {
+  CustomerNotification,
+  CustomerNotificationDocument,
+} from '../src/customer-app/schemas/customer-notification.schema.js';
+import { DeviceToken, DeviceTokenDocument } from '../src/customer-app/schemas/device-token.schema.js';
 import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
 
 // 14 Oct 2026, 11:43 AM IST
@@ -184,7 +193,7 @@ describe('NotificationEmailService', () => {
   });
 });
 
-describe('/transactions/:id/notification', () => {
+describe('customer email on a new entry', () => {
   let replSet: MongoMemoryReplSet;
   let app: INestApplication<Server>;
   let customers: Model<CustomerDocument>;
@@ -193,7 +202,11 @@ describe('/transactions/:id/notification', () => {
   let jwt: JwtService;
   let redis: FakeRedisService;
   let notifications: NotificationService;
+  let accounts: Model<CustomerAccountDocument>;
+  let inbox: Model<CustomerNotificationDocument>;
+  let devices: Model<DeviceTokenDocument>;
   const emailSend = vi.fn();
+  const firebase = { isConfigured: true, sendToTokens: vi.fn() };
 
   beforeAll(async () => {
     replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
@@ -206,9 +219,10 @@ describe('/transactions/:id/notification', () => {
           { name: Transaction.name, schema: TransactionSchema },
           { name: Shop.name, schema: ShopSchema },
         ]),
+        CustomerAppModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
-      controllers: [TransactionController, NotificationController],
+      controllers: [TransactionController],
       providers: [
         TransactionService,
         NotificationService,
@@ -216,6 +230,7 @@ describe('/transactions/:id/notification', () => {
         JwtAuthGuard,
         { provide: RedisService, useValue: redis },
         { provide: NotificationEmailService, useValue: { send: emailSend } },
+        { provide: FirebaseService, useValue: firebase },
       ],
     }).compile();
 
@@ -227,7 +242,10 @@ describe('/transactions/:id/notification', () => {
     shops = moduleRef.get(getModelToken(Shop.name));
     jwt = moduleRef.get(JwtService);
     notifications = moduleRef.get(NotificationService);
-    for (const model of [customers, transactions, shops] as Model<unknown>[]) {
+    accounts = moduleRef.get(getModelToken(CustomerAccount.name));
+    inbox = moduleRef.get(getModelToken(CustomerNotification.name));
+    devices = moduleRef.get(getModelToken(DeviceToken.name));
+    for (const model of [customers, transactions, shops, accounts, inbox, devices] as Model<unknown>[]) {
       await model.createCollection();
       await model.syncIndexes();
     }
@@ -242,9 +260,15 @@ describe('/transactions/:id/notification', () => {
     await transactions.deleteMany({});
     await customers.deleteMany({});
     await shops.deleteMany({});
+    await accounts.deleteMany({});
+    await inbox.deleteMany({});
+    await devices.deleteMany({});
     redis.data.clear();
     emailSend.mockReset();
     emailSend.mockResolvedValue({ ok: true });
+    firebase.isConfigured = true;
+    firebase.sendToTokens.mockReset();
+    firebase.sendToTokens.mockResolvedValue({ invalidTokens: [], successCount: 1 });
   });
 
   const http = () => request(app.getHttpServer());
@@ -275,74 +299,79 @@ describe('/transactions/:id/notification', () => {
     return doc.id as string;
   }
 
-  async function newEntry(shop: { auth: Record<string, string> }, customerId: string, note = 'Tea, biscuits') {
-    const { body } = await http()
+  function postEntry(
+    shop: { auth: Record<string, string> },
+    customerId: string,
+    { note = 'Tea, biscuits', clientRequestId = randomUUID() } = {},
+  ) {
+    return http()
       .post(`/customers/${customerId}/transactions`)
       .set(shop.auth)
-      .send({ amount: 50000, clientRequestId: randomUUID(), note, type: 'gave' })
-      .expect(201);
+      .send({ amount: 50000, clientRequestId, note, type: 'gave' });
+  }
+
+  async function newEntry(shop: { auth: Record<string, string> }, customerId: string, note = 'Tea, biscuits') {
+    const { body } = await postEntry(shop, customerId, { note }).expect(201);
     return body;
   }
 
-  const report = (shop: { auth: Record<string, string> }, id: string, body: object) =>
-    http().post(`/transactions/${id}/notification`).set(shop.auth).send(body);
-
   const stored = async (id: string) => (await transactions.findById(id).lean())?.notification;
 
-  it('creating an entry returns the server-built message, phone, hasEmail and pending', async () => {
-    const shop = await newShop();
-    const customerId = await newCustomer(shop.shopId);
-    const body = await newEntry(shop, customerId);
+  /** The email goes out in the background after the save: wait for its outcome. */
+  async function settled(id: string) {
+    await vi.waitFor(async () => expect((await stored(id))?.status).not.toBe('pending'), { timeout: 5000 });
+    return stored(id);
+  }
 
-    expect(body.messageText).toMatch(
-      /^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\) on \d{1,2} \w{3} \d{4}, \d{1,2}:\d{2} (AM|PM)\. Total due: Rs\.500\.$/,
-    );
-    expect(body.customerPhone).toMatch(/^\+919\d{9}$/);
-    expect(body.hasEmail).toBe(true);
-    expect(body.transaction.notification).toEqual({ smsDelivered: false, status: 'pending' });
-    // The date in the message is the stored createdAt in IST.
-    expect(body.messageText).toContain(formatIst(new Date(body.transaction.createdAt)));
+  /** The text of the one email sent so far. */
+  const sentText = () => emailSend.mock.calls[0]?.[0]?.text as string;
+
+  it('saving an entry for a customer with an email emails them from the server', async () => {
+    const shop = await newShop();
+    const body = await newEntry(shop, await newCustomer(shop.shopId, 'ramesh@example.com'));
+
+    // Saved straight away; the email follows in the background.
+    expect(body.transaction.notification).toEqual({ status: 'pending' });
+    expect((await settled(body.transaction.id))?.status).toBe('email_sent');
+    expect(emailSend).toHaveBeenCalledTimes(1);
+    expect(emailSend).toHaveBeenCalledWith({
+      subject: 'Sharma General Store: khata update',
+      text: expect.stringMatching(
+        /^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\) on \d{1,2} \w{3} \d{4}, \d{1,2}:\d{2} (AM|PM)\. Total due: Rs\.500\.$/,
+      ),
+      to: 'ramesh@example.com',
+      transactionId: body.transaction.id,
+    });
+    // The date in the email is the stored createdAt in IST.
+    expect(sentText()).toContain(formatIst(new Date(body.transaction.createdAt)));
   });
 
-  it('sms sent: status sms_sent and no email', async () => {
+  it('the response carries nothing for sending an SMS', async () => {
     const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
-
-    const { body } = await report(shop, entry.transaction.id, { smsResult: 'sent' }).expect(200);
-
-    expect(body).toMatchObject({ emailSent: false, smsResult: 'sent', status: 'sms_sent' });
-    expect(emailSend).not.toHaveBeenCalled();
+    const body = await newEntry(shop, await newCustomer(shop.shopId));
+    expect(Object.keys(body).sort()).toEqual(['balance', 'transaction']);
+    expect(body.transaction.notification).not.toHaveProperty('smsDelivered');
+    await settled(body.transaction.id);
   });
 
-  it.each(SMS_RESULTS.filter((r) => r !== 'sent'))(
-    '%s with an email on file: email_sent, using only stored data',
-    async (smsResult) => {
-      const shop = await newShop();
-      const entry = await newEntry(shop, await newCustomer(shop.shopId, 'ramesh@example.com'));
-
-      const { body } = await report(shop, entry.transaction.id, { smsResult }).expect(200);
-
-      expect(body).toMatchObject({ emailSent: true, smsResult, status: 'email_sent' });
-      expect(emailSend).toHaveBeenCalledTimes(1);
-      expect(emailSend).toHaveBeenCalledWith({
-        subject: 'Sharma General Store: khata update',
-        text: entry.messageText,
-        to: 'ramesh@example.com',
-        transactionId: entry.transaction.id,
-      });
-    },
-  );
-
-  it('failure without an email: not_delivered, nothing sent', async () => {
+  it('the old SMS report endpoint is gone', async () => {
     const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId, null));
-    expect(entry.hasEmail).toBe(false);
+    const body = await newEntry(shop, await newCustomer(shop.shopId));
+    await settled(body.transaction.id);
+    await http()
+      .post(`/transactions/${body.transaction.id}/notification`)
+      .set(shop.auth)
+      .send({ smsResult: 'sent' })
+      .expect(404);
+  });
 
-    const { body } = await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200);
+  it("a customer without an email: 'skipped', nothing sent", async () => {
+    const shop = await newShop();
+    const body = await newEntry(shop, await newCustomer(shop.shopId, null));
 
-    expect(body.status).toBe('not_delivered');
+    expect(body.transaction.notification.status).toBe('skipped');
+    expect((await stored(body.transaction.id))?.status).toBe('skipped');
     expect(emailSend).not.toHaveBeenCalled();
-    expect((await stored(entry.transaction.id))?.emailError).toBe('no_email');
   });
 
   it('Resend failing: not_delivered with a short error code', async () => {
@@ -350,183 +379,104 @@ describe('/transactions/:id/notification', () => {
     const shop = await newShop();
     const entry = await newEntry(shop, await newCustomer(shop.shopId));
 
-    const { body } = await report(shop, entry.transaction.id, { smsResult: 'timeout' }).expect(200);
-
-    expect(body).toMatchObject({ emailSent: false, status: 'not_delivered' });
-    expect((await stored(entry.transaction.id))?.emailError).toBe('provider_error');
+    const notification = await settled(entry.transaction.id);
+    expect(notification).toMatchObject({ emailError: 'provider_error', emailSent: false, status: 'not_delivered' });
   });
 
-  it('a final status never changes again, and nothing is re-sent', async () => {
+  it('a retry with the same clientRequestId never emails twice', async () => {
     const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
-    await report(shop, entry.transaction.id, { smsResult: 'no_service' }).expect(200);
+    const customerId = await newCustomer(shop.shopId);
+    const clientRequestId = randomUUID();
 
-    const again = await report(shop, entry.transaction.id, { smsResult: 'generic_failure' }).expect(200);
-    const sent = await report(shop, entry.transaction.id, { smsResult: 'sent' }).expect(200);
+    const first = await postEntry(shop, customerId, { clientRequestId }).expect(201);
+    await settled(first.body.transaction.id);
+    const retry = await postEntry(shop, customerId, { clientRequestId }).expect(200);
 
-    expect(again.body.status).toBe('email_sent');
-    expect(sent.body.status).toBe('email_sent');
+    expect(retry.body.transaction.id).toBe(first.body.transaction.id);
+    expect(retry.body.transaction.notification.status).toBe('email_sent');
     expect(emailSend).toHaveBeenCalledTimes(1);
   });
 
-  it('parallel failure reports send exactly one email', async () => {
+  it('a double tap (parallel saves with one clientRequestId) sends exactly one email', async () => {
     // A slow email widens the race window.
-    emailSend.mockImplementation(
-      () => new Promise((resolve) => setTimeout(() => resolve({ ok: true }), 150)),
-    );
+    emailSend.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve({ ok: true }), 150)));
     const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
+    const customerId = await newCustomer(shop.shopId);
+    const clientRequestId = randomUUID();
 
     const responses = await Promise.all(
-      Array.from({ length: 8 }, (_, i) =>
-        report(shop, entry.transaction.id, { smsResult: i % 2 ? 'timeout' : 'no_sim' }),
-      ),
+      Array.from({ length: 6 }, () => postEntry(shop, customerId, { clientRequestId })),
     );
 
-    expect(responses.every((r) => r.status === 200)).toBe(true);
+    expect(responses.every((r) => r.status === 201 || r.status === 200)).toBe(true);
+    await settled(responses[0].body.transaction.id);
     expect(emailSend).toHaveBeenCalledTimes(1);
-    expect((await stored(entry.transaction.id))?.status).toBe('email_sent');
   });
 
-  it("returns 404 for another shop's entry and changes nothing", async () => {
-    const owner = await newShop();
-    const intruder = await newShop();
-    const entry = await newEntry(owner, await newCustomer(owner.shopId));
+  it('the email goes only to the address saved on the customer', async () => {
+    const shop = await newShop();
+    const customerId = await newCustomer(shop.shopId, 'saved@example.com');
+    await http()
+      .post(`/customers/${customerId}/transactions`)
+      .set(shop.auth)
+      .send({ amount: 50000, clientRequestId: randomUUID(), email: 'attacker@example.com', type: 'gave' })
+      .expect(400);
+    const entry = await newEntry(shop, customerId);
+    await settled(entry.transaction.id);
+    expect(emailSend).toHaveBeenCalledWith(expect.objectContaining({ to: 'saved@example.com' }));
+  });
 
-    await report(intruder, entry.transaction.id, { smsResult: 'no_sim' }).expect(404);
-    await report(intruder, 'not-an-id', { smsResult: 'no_sim' }).expect(404);
+  it('an email removed after saving: not_delivered, nothing sent', async () => {
+    const shop = await newShop();
+    const customerId = await newCustomer(shop.shopId);
+    const entry = await insertPending(shop.shopId, customerId);
+    await customers.updateOne({ _id: customerId }, { $set: { email: null } });
 
-    expect((await stored(entry.transaction.id))?.status).toBe('pending');
+    expect(await notifications.sendEntryNotification(new Types.ObjectId(shop.shopId), entry._id)).toBe('not_delivered');
+    expect((await stored(entry.id))?.emailError).toBe('no_email');
     expect(emailSend).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [{ smsResult: 'no_sim', email: 'attacker@example.com' }, 'email address'],
-    [{ smsResult: 'no_sim', text: 'Pay now at evil.example' }, 'message text'],
-    [{ smsResult: 'no_sim', to: 'attacker@example.com' }, 'recipient'],
-    [{ smsResult: 'no_sim', status: 'email_sent' }, 'status'],
-    [{ smsResult: 'delivered_maybe' }, 'unknown smsResult'],
-    [{ delivered: false }, 'delivered false'],
-    [{}, 'empty body'],
-  ])('rejects %j (%s) without sending anything', async (body, _reason) => {
+  it('sendEntryNotification leaves a finished entry alone and never throws', async () => {
     const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
-    await report(shop, entry.transaction.id, body).expect(400);
-    expect(emailSend).not.toHaveBeenCalled();
-    expect((await stored(entry.transaction.id))?.status).toBe('pending');
-  });
+    const body = await newEntry(shop, await newCustomer(shop.shopId));
+    await settled(body.transaction.id);
 
-  it('requires an access token', async () => {
-    await http().post(`/transactions/${new Types.ObjectId()}/notification`).send({ smsResult: 'sent' }).expect(401);
-  });
-
-  it('stores smsErrorCode with the result', async () => {
-    const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId, null));
-
-    const { body } = await report(shop, entry.transaction.id, {
-      smsErrorCode: 1,
-      smsResult: 'generic_failure',
-    }).expect(200);
-
-    expect(body).toMatchObject({ smsErrorCode: 1, smsResult: 'generic_failure', status: 'not_delivered' });
-    expect((await stored(entry.transaction.id))?.smsErrorCode).toBe(1);
-  });
-
-  it.each([-1, 1000, 1.5, 'abc'])('rejects smsErrorCode %j', async (smsErrorCode) => {
-    const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
-    await report(shop, entry.transaction.id, { smsErrorCode, smsResult: 'generic_failure' }).expect(400);
-    expect(emailSend).not.toHaveBeenCalled();
-  });
-
-  it.each(['limit_exceeded', 'invalid_number', 'sim_not_ready'])(
-    'new value %s is accepted and falls back to email',
-    async (smsResult) => {
-      const shop = await newShop();
-      const entry = await newEntry(shop, await newCustomer(shop.shopId));
-      const { body } = await report(shop, entry.transaction.id, { smsErrorCode: 5, smsResult }).expect(200);
-      expect(body.status).toBe('email_sent');
-    },
-  );
-
-  it('accepts every smsResult the app can send, and rejects anything else', async () => {
-    // Drift guard: the app's list (kaapyapp/src/api/notifications.ts) must be a subset of ours.
-    const appFile = path.resolve(__dirname, '../../kaapyapp/src/api/notifications.ts');
-    if (existsSync(appFile)) {
-      const source = readFileSync(appFile, 'utf8');
-      const block = source.match(/SMS_RESULTS = \[([\s\S]*?)\] as const/)?.[1] ?? '';
-      const appValues = [...block.matchAll(/'([a-z_]+)'/g)].map((match) => match[1]);
-      expect(appValues.length).toBeGreaterThan(0);
-      expect([...SMS_RESULTS]).toEqual(expect.arrayContaining(appValues));
-    }
-
-    const shop = await newShop();
-    for (const smsResult of SMS_RESULTS) {
-      const entry = await newEntry(shop, await newCustomer(shop.shopId, null));
-      await report(shop, entry.transaction.id, { smsResult }).expect(200);
-    }
-    const entry = await newEntry(shop, await newCustomer(shop.shopId));
-    await report(shop, entry.transaction.id, { smsResult: 'carrier_on_fire' }).expect(400);
+    const id = new Types.ObjectId(body.transaction.id);
+    expect(await notifications.sendEntryNotification(new Types.ObjectId(shop.shopId), id)).toBeNull();
+    // Another shop's entry: nothing happens.
+    expect(await notifications.sendEntryNotification(new Types.ObjectId(), id)).toBeNull();
+    expect(emailSend).toHaveBeenCalledTimes(1);
   });
 
   it('logs ids, codes and booleans only', async () => {
     const logSpy = vi.spyOn(Logger.prototype, 'log');
-    const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId, 'private@example.com'));
     emailSend.mockResolvedValue({ error: 'provider_error', ok: false });
-
-    await report(shop, entry.transaction.id, { smsErrorCode: 4, smsResult: 'no_service' }).expect(200);
+    const shop = await newShop();
+    const customerId = await newCustomer(shop.shopId, 'private@example.com');
+    const entry = await newEntry(shop, customerId);
+    await settled(entry.transaction.id);
 
     const line = logSpy.mock.calls.map((call) => String(call[0])).find((text) => text.includes(entry.transaction.id));
     expect(line).toBe(
       `Entry ${entry.transaction.id} notification: not_delivered ` +
-        '(smsResult=no_service, smsErrorCode=4, emailAttempted=true, customerHasEmail=true)',
+        '(inApp=false, pushSent=false, emailError=provider_error, emailAttempted=true, customerHasEmail=true)',
     );
+    const phone = (await customers.findById(customerId).lean())?.phone as string;
     const everything = logSpy.mock.calls.flat().join(' ');
     expect(everything).not.toContain('private@example.com');
-    expect(everything).not.toContain(entry.customerPhone);
-    expect(everything).not.toContain(entry.messageText);
+    expect(everything).not.toContain(phone);
+    expect(everything).not.toContain('Tea, biscuits');
     logSpy.mockRestore();
   });
 
-  it('logs why nothing was emailed when the customer has no email', async () => {
-    const logSpy = vi.spyOn(Logger.prototype, 'log');
-    const shop = await newShop();
-    const entry = await newEntry(shop, await newCustomer(shop.shopId, null));
-    await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200);
-    const line = logSpy.mock.calls.map((call) => String(call[0])).find((text) => text.includes(entry.transaction.id));
-    expect(line).toContain('emailAttempted=false, customerHasEmail=false');
-    logSpy.mockRestore();
-  });
-
-  it('delivered only marks a sent SMS and never emails or changes status', async () => {
-    const shop = await newShop();
-    const pending = await newEntry(shop, await newCustomer(shop.shopId));
-
-    // Before sms_sent: no effect at all.
-    const early = await report(shop, pending.transaction.id, { delivered: true }).expect(200);
-    expect(early.body).toMatchObject({ smsDelivered: false, status: 'pending' });
-
-    await report(shop, pending.transaction.id, { smsResult: 'sent' }).expect(200);
-    const late = await report(shop, pending.transaction.id, { delivered: true }).expect(200);
-    expect(late.body).toMatchObject({ smsDelivered: true, status: 'sms_sent' });
-
-    // On a failed SMS: still nothing.
-    const failed = await newEntry(shop, await newCustomer(shop.shopId, null));
-    await report(shop, failed.transaction.id, { smsResult: 'no_sim' }).expect(200);
-    const afterFail = await report(shop, failed.transaction.id, { delivered: true }).expect(200);
-    expect(afterFail.body).toMatchObject({ smsDelivered: false, status: 'not_delivered' });
-    expect(emailSend).not.toHaveBeenCalled();
-  });
-
-  it(`stops at ${MAX_EMAILS_PER_CUSTOMER_PER_DAY} fallback emails per customer per day`, async () => {
+  it(`stops at ${MAX_EMAILS_PER_CUSTOMER_PER_DAY} emails per customer per day`, async () => {
     const shop = await newShop();
     const customerId = await newCustomer(shop.shopId);
     const statuses: string[] = [];
     for (let i = 0; i < MAX_EMAILS_PER_CUSTOMER_PER_DAY + 1; i += 1) {
       const entry = await newEntry(shop, customerId);
-      statuses.push((await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200)).body.status);
+      statuses.push((await settled(entry.transaction.id))?.status as string);
     }
     expect(statuses.slice(0, MAX_EMAILS_PER_CUSTOMER_PER_DAY).every((s) => s === 'email_sent')).toBe(true);
     expect(statuses.at(-1)).toBe('not_delivered');
@@ -534,7 +484,7 @@ describe('/transactions/:id/notification', () => {
 
     // Another customer of the same shop is unaffected.
     const other = await newEntry(shop, await newCustomer(shop.shopId));
-    expect((await report(shop, other.transaction.id, { smsResult: 'no_sim' })).body.status).toBe('email_sent');
+    expect((await settled(other.transaction.id))?.status).toBe('email_sent');
   });
 
   it(`stops at ${MAX_EMAILS_PER_SHOP_PER_DAY} emails per shop per day`, async () => {
@@ -544,50 +494,226 @@ describe('/transactions/:id/notification', () => {
     redis.data.set(`notify:email:shop:${shop.shopId}:${day}`, String(MAX_EMAILS_PER_SHOP_PER_DAY));
 
     const entry = await newEntry(shop, await newCustomer(shop.shopId));
-    const { body } = await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200);
+    const notification = await settled(entry.transaction.id);
 
-    expect(body.status).toBe('not_delivered');
+    expect(notification).toMatchObject({ emailError: 'rate_limited', status: 'not_delivered' });
     expect(emailSend).not.toHaveBeenCalled();
-    expect((await stored(entry.transaction.id))?.emailError).toBe('rate_limited');
   });
+
+  /** A 'pending' entry written directly, as if the server stopped before emailing. */
+  async function insertPending(
+    shopId: string,
+    customerId: string,
+    createdAt = new Date(),
+    language: LanguageCode = 'en',
+  ): Promise<TransactionDocument> {
+    return transactions.create({
+      amount: 50000,
+      balanceAfter: 50000,
+      clientRequestId: randomUUID(),
+      createdAt,
+      customerId: new Types.ObjectId(customerId),
+      note: 'Tea',
+      notification: { includeNote: true, language, status: 'pending' },
+      shopId: new Types.ObjectId(shopId),
+      type: TransactionType.GAVE,
+    });
+  }
 
   it('cleanup turns 24h-old pending entries into unknown and never emails', async () => {
     const shop = await newShop();
     const customerId = await newCustomer(shop.shopId);
-    const old = await newEntry(shop, customerId);
-    const fresh = await newEntry(shop, customerId);
+    const now = new Date();
+    const old = await insertPending(shop.shopId, customerId, new Date(now.getTime() - 25 * 60 * 60 * 1000));
+    const fresh = await insertPending(shop.shopId, customerId, new Date(now.getTime() - 60 * 1000));
     const done = await newEntry(shop, customerId);
-    await report(shop, done.transaction.id, { smsResult: 'sent' }).expect(200);
+    await settled(done.transaction.id);
+    emailSend.mockClear();
 
-    const tomorrow = new Date(new Date(old.transaction.createdAt).getTime() + 24 * 60 * 60 * 1000 + 1000);
-    // Only entries created more than 24h before "now" qualify; make "fresh" newer.
-    await transactions.collection.updateOne(
-      { _id: new Types.ObjectId(fresh.transaction.id) },
-      { $set: { createdAt: new Date(tomorrow.getTime() - 60 * 1000) } },
-    );
+    expect(await notifications.markStaleAsUnknown(now)).toBe(1);
+    expect((await stored(old.id))?.status).toBe('unknown');
+    expect((await stored(fresh.id))?.status).toBe('pending');
+    expect((await stored(done.transaction.id))?.status).toBe('email_sent');
 
-    expect(await notifications.markStaleAsUnknown(tomorrow)).toBe(1);
-    expect((await stored(old.transaction.id))?.status).toBe('unknown');
-    expect((await stored(fresh.transaction.id))?.status).toBe('pending');
-    expect((await stored(done.transaction.id))?.status).toBe('sms_sent');
+    // An 'unknown' entry is never emailed later.
+    expect(await notifications.sendEntryNotification(new Types.ObjectId(shop.shopId), old._id)).toBeNull();
     expect(emailSend).not.toHaveBeenCalled();
+  });
 
-    // A late report after cleanup changes nothing.
-    await report(shop, old.transaction.id, { smsResult: 'no_sim' }).expect(200);
-    expect((await stored(old.transaction.id))?.status).toBe('unknown');
-    expect(emailSend).not.toHaveBeenCalled();
+  describe('customers with the Kaapy app (push, else email)', () => {
+    /** Signs the shop's customer in to the app, optionally with phones registered for push. */
+    async function signInCustomer(customerId: string, tokens: string[] = [], language: LanguageCode = 'en') {
+      const customer = await customers.findById(customerId).orFail();
+      // A high Kaapy credit limit: these tests are about messages, not the ₹100 limit.
+      const account = await accounts.create({
+        creditLimit: 10_000_000,
+        creditTermsAcceptedAt: new Date(),
+        email: `${randomUUID()}@example.com`,
+        language,
+        phone: customer.phone,
+      });
+      for (const token of tokens) {
+        await devices.create({ accountId: account._id, platform: 'android', token });
+      }
+      return account;
+    }
+
+    it('records the entry in the app, pushes it to every phone, and sends no email', async () => {
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId, 'ramesh@example.com');
+      const account = await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa', 'token-phone-two-bbbbbbbbbb']);
+
+      const body = await newEntry(shop, customerId);
+      expect(body.transaction.notification).toEqual({ status: 'pending' });
+      const final = await settled(body.transaction.id);
+      expect(final?.status).toBe('app_sent');
+      expect(final?.pushSent).toBe(true);
+      expect(emailSend).not.toHaveBeenCalled();
+
+      const saved = await inbox.findOne({ transactionId: body.transaction.id }).lean().orFail();
+      expect(saved.accountId.equals(account._id)).toBe(true);
+      expect(saved.khataId.toString()).toBe(customerId);
+      expect(saved.title).toBe('Sharma General Store: khata update');
+      expect(saved.body).toMatch(/^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\)/);
+      expect(saved.pushedAt).toBeInstanceOf(Date);
+      expect(saved.readAt).toBeNull();
+
+      expect(firebase.sendToTokens).toHaveBeenCalledTimes(1);
+      const [tokens, message] = firebase.sendToTokens.mock.calls[0];
+      expect([...tokens].sort()).toEqual(['token-phone-one-aaaaaaaaaa', 'token-phone-two-bbbbbbbbbb']);
+      expect(message).toEqual({
+        body: saved.body,
+        data: { khataId: customerId, kind: 'ledger_entry', notificationId: saved._id.toString(), shopId: shop.shopId },
+        title: saved.title,
+      });
+    });
+
+    it('a customer with the app but no email is notified, not skipped', async () => {
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId, null);
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa']);
+      const body = await newEntry(shop, customerId);
+      expect((await settled(body.transaction.id))?.status).toBe('app_sent');
+    });
+
+    it('uses the language the customer chose in the app', async () => {
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId);
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa'], 'hi');
+      const body = await newEntry(shop, customerId);
+      await settled(body.transaction.id);
+      const saved = await inbox.findOne({ transactionId: body.transaction.id }).lean().orFail();
+      expect(saved.body).toBe(
+        buildNotificationMessage({
+          amount: 50000,
+          balanceAfter: 50000,
+          createdAt: new Date(body.transaction.createdAt),
+          includeNote: true,
+          language: 'hi',
+          note: 'Tea, biscuits',
+          shopName: 'Sharma General Store',
+          type: TransactionType.GAVE,
+        }),
+      );
+    });
+
+    it('no phone registered: kept in the app list and emailed instead', async () => {
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId, 'ramesh@example.com');
+      await signInCustomer(customerId);
+      const body = await newEntry(shop, customerId);
+      const final = await settled(body.transaction.id);
+      expect(final?.status).toBe('email_sent');
+      expect(final?.pushSent).toBe(false);
+      expect(firebase.sendToTokens).not.toHaveBeenCalled();
+      expect(await inbox.countDocuments({ transactionId: body.transaction.id })).toBe(1);
+    });
+
+    it('push failing with no email: still app_sent (it is in the app list)', async () => {
+      firebase.sendToTokens.mockResolvedValue({ invalidTokens: [], successCount: 0 });
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId, null);
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa']);
+      const body = await newEntry(shop, customerId);
+      const final = await settled(body.transaction.id);
+      expect(final?.status).toBe('app_sent');
+      expect(final?.pushSent).toBe(false);
+    });
+
+    it('Firebase not configured: no push is tried, email is the fallback', async () => {
+      firebase.isConfigured = false;
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId, 'ramesh@example.com');
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa']);
+      const body = await newEntry(shop, customerId);
+      expect((await settled(body.transaction.id))?.status).toBe('email_sent');
+      expect(firebase.sendToTokens).not.toHaveBeenCalled();
+    });
+
+    it('deletes tokens FCM says are dead', async () => {
+      firebase.sendToTokens.mockResolvedValue({ invalidTokens: ['token-dead-cccccccccccccccc'], successCount: 1 });
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId);
+      await signInCustomer(customerId, ['token-dead-cccccccccccccccc', 'token-live-dddddddddddddddd']);
+      const body = await newEntry(shop, customerId);
+      await settled(body.transaction.id);
+      expect((await devices.find().lean()).map((device) => device.token)).toEqual(['token-live-dddddddddddddddd']);
+    });
+
+    it('a retried request never notifies twice', async () => {
+      const shop = await newShop();
+      const customerId = await newCustomer(shop.shopId);
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa']);
+      const clientRequestId = randomUUID();
+      const first = await postEntry(shop, customerId, { clientRequestId }).expect(201);
+      await settled(first.body.transaction.id);
+      await postEntry(shop, customerId, { clientRequestId }).expect(200);
+      expect(firebase.sendToTokens).toHaveBeenCalledTimes(1);
+      expect(await inbox.countDocuments()).toBe(1);
+    });
+
+    it('messages turned off: nothing reaches the app either', async () => {
+      const shop = await newShop({ settings: { notifyCustomers: false } });
+      const customerId = await newCustomer(shop.shopId);
+      await signInCustomer(customerId, ['token-phone-one-aaaaaaaaaa']);
+      const body = await newEntry(shop, customerId);
+      expect(body.transaction.notification).toEqual({ status: 'skipped' });
+      expect(await inbox.countDocuments()).toBe(0);
+      expect(firebase.sendToTokens).not.toHaveBeenCalled();
+    });
   });
 
   it('notification updates cannot touch the immutable ledger fields', async () => {
     const shop = await newShop();
     const entry = await newEntry(shop, await newCustomer(shop.shopId));
+    await settled(entry.transaction.id);
     await expect(
       transactions.updateOne(
         { _id: entry.transaction.id },
-        { $set: { 'notification.status': 'sms_sent', amount: 1 } },
+        { $set: { 'notification.status': 'email_sent', amount: 1 } },
       ),
     ).rejects.toThrow('immutable');
     expect((await transactions.findById(entry.transaction.id).lean())?.amount).toBe(50000);
+  });
+
+  it("entries saved while the app sent SMS still list with their status", async () => {
+    const shop = await newShop();
+    const customerId = await newCustomer(shop.shopId);
+    // As stored by the SMS version (extra fields included).
+    await transactions.collection.insertOne({
+      amount: 100,
+      balanceAfter: 100,
+      clientRequestId: randomUUID(),
+      createdAt: new Date(),
+      customerId: new Types.ObjectId(customerId),
+      note: null,
+      notification: { emailSent: false, smsDelivered: true, smsResult: 'sent', status: 'sms_sent' },
+      shopId: new Types.ObjectId(shop.shopId),
+      type: 'gave',
+    });
+
+    const list = await http().get(`/customers/${customerId}/transactions`).set(shop.auth).expect(200);
+    expect(list.body.items[0].notification).toEqual({ status: 'sms_sent' });
   });
 
   describe('shop message settings (read on the server when the entry is saved)', () => {
@@ -595,19 +721,14 @@ describe('/transactions/:id/notification', () => {
       settings: { emailFallback: true, includeNote: true, messageLanguage: 'en', notifyCustomers: true, ...values },
     });
 
-    it("notifyCustomers off: the entry is saved, status 'skipped', no message, nothing sent later", async () => {
+    it("notifyCustomers off: the entry is saved, status 'skipped', nothing sent", async () => {
       const shop = await newShop(settings({ notifyCustomers: false }));
       const customerId = await newCustomer(shop.shopId);
       const body = await newEntry(shop, customerId);
 
       expect(body.transaction.amount).toBe(50000);
       expect(body.balance).toBe(50000);
-      expect(body.messageText).toBeNull();
       expect(body.transaction.notification.status).toBe('skipped');
-
-      // Even a (buggy) report changes nothing and sends no email.
-      await report(shop, body.transaction.id, { smsResult: 'no_sim' }).expect(200);
-      expect((await stored(body.transaction.id))?.status).toBe('skipped');
       expect(emailSend).not.toHaveBeenCalled();
 
       // The ledger lists it as skipped too.
@@ -618,9 +739,10 @@ describe('/transactions/:id/notification', () => {
     it("messageLanguage 'app' with Hindi: Hindi text with ₹ and Latin digits", async () => {
       const shop = await newShop({ language: 'hi', ...settings({ messageLanguage: 'app' }) });
       const body = await newEntry(shop, await newCustomer(shop.shopId), 'चाय');
-      expect(body.messageText).toContain('आपके खाते में ₹500 उधार लिखा (चाय)');
-      expect(body.messageText).toContain('कुल बाकी: ₹500');
-      expect(body.messageText).not.toMatch(/[०-९]/);
+      await settled(body.transaction.id);
+      expect(sentText()).toContain('आपके खाते में ₹500 उधार लिखा (चाय)');
+      expect(sentText()).toContain('कुल बाकी: ₹500');
+      expect(sentText()).not.toMatch(/[०-९]/);
     });
 
     it("messageLanguage 'en' keeps English even for a Hindi shop, and 'app' with 'en' is English", async () => {
@@ -628,47 +750,49 @@ describe('/transactions/:id/notification', () => {
       const english = await newShop({ language: 'en', ...settings({ messageLanguage: 'app' }) });
       const a = await newEntry(hindi, await newCustomer(hindi.shopId));
       const b = await newEntry(english, await newCustomer(english.shopId));
-      expect(a.messageText).toMatch(/^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\)/);
-      expect(b.messageText).toMatch(/^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\)/);
+      await settled(a.transaction.id);
+      await settled(b.transaction.id);
+      for (const [payload] of emailSend.mock.calls) {
+        expect(payload.text).toMatch(/^Sharma General Store: Rs\.500 added to your khata \(Tea, biscuits\)/);
+      }
+      expect(emailSend).toHaveBeenCalledTimes(2);
     });
 
-    it('includeNote off leaves the item out of the message', async () => {
+    it('includeNote off leaves the item out of the email', async () => {
       const shop = await newShop(settings({ includeNote: false }));
       const body = await newEntry(shop, await newCustomer(shop.shopId), 'Secret item');
-      expect(body.messageText).not.toContain('Secret item');
-      expect(body.messageText).toMatch(/^Sharma General Store: Rs\.500 added to your khata on /);
+      await settled(body.transaction.id);
+      expect(sentText()).not.toContain('Secret item');
+      expect(sentText()).toMatch(/^Sharma General Store: Rs\.500 added to your khata on /);
       // The entry itself still keeps the note.
       expect(body.transaction.note).toBe('Secret item');
     });
 
-    it('emailFallback off: a failed SMS becomes not_delivered without any email', async () => {
+    it('the old emailFallback setting no longer stops the email', async () => {
       const shop = await newShop(settings({ emailFallback: false }));
       const entry = await newEntry(shop, await newCustomer(shop.shopId));
-      const { body } = await report(shop, entry.transaction.id, { smsResult: 'no_service' }).expect(200);
-      expect(body).toMatchObject({ emailSent: false, status: 'not_delivered' });
-      expect(emailSend).not.toHaveBeenCalled();
+      expect((await settled(entry.transaction.id))?.status).toBe('email_sent');
     });
 
-    it('the email fallback uses the message language for the text and the subject', async () => {
+    it('the email uses the message language for the text and the subject', async () => {
       const shop = await newShop({ language: 'ta', ...settings({ messageLanguage: 'app' }) });
       const entry = await newEntry(shop, await newCustomer(shop.shopId), 'அரிசி');
-      await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200);
+      await settled(entry.transaction.id);
       expect(emailSend).toHaveBeenCalledWith(
-        expect.objectContaining({
-          subject: 'Sharma General Store: கணக்கு விவரம்',
-          text: entry.messageText,
-        }),
+        expect.objectContaining({ subject: 'Sharma General Store: கணக்கு விவரம்' }),
       );
-      expect(entry.messageText).toContain('₹500');
+      expect(sentText()).toContain('₹500');
     });
 
     it('settings changed after saving do not change that entry', async () => {
-      const shop = await newShop(settings({ emailFallback: true }));
-      const entry = await newEntry(shop, await newCustomer(shop.shopId));
-      await shops.updateOne({ _id: shop.shopId }, { $set: { 'settings.emailFallback': false, language: 'hi', 'settings.messageLanguage': 'app' } });
-      await report(shop, entry.transaction.id, { smsResult: 'no_sim' }).expect(200);
-      expect(emailSend).toHaveBeenCalledWith(expect.objectContaining({ text: entry.messageText }));
-      expect(entry.messageText).toMatch(/^Sharma General Store: Rs\./);
+      const shop = await newShop(settings({}));
+      const customerId = await newCustomer(shop.shopId);
+      // Saved in English, then the shop switches to Hindi before the email goes out.
+      const entry = await insertPending(shop.shopId, customerId, new Date(), 'en');
+      await shops.updateOne({ _id: shop.shopId }, { $set: { language: 'hi', 'settings.messageLanguage': 'app' } });
+
+      expect(await notifications.sendEntryNotification(new Types.ObjectId(shop.shopId), entry._id)).toBe('email_sent');
+      expect(sentText()).toMatch(/^Sharma General Store: Rs\./);
     });
   });
 });
