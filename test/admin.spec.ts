@@ -28,7 +28,10 @@ import { WithdrawalsService } from '../src/payments/withdrawals.service.js';
 import { ScoreEvent, ScoreEventSchema, ScoreStatement, ScoreStatementSchema } from '../src/score/schemas/score.schema.js';
 import { ScoreService } from '../src/score/score.service.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
+import { ComplaintModelsModule } from '../src/complaints/complaint-models.module.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { KycGate } from '../src/kyc/kyc.gate.js';
+import { KycModelsModule } from '../src/kyc/kyc-models.module.js';
 import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
@@ -43,6 +46,7 @@ import {
   TransactionSchema,
   TransactionType,
 } from '../src/transaction/schemas/transaction.schema.js';
+import { RecordDetailsService } from '../src/history/record-details.service.js';
 import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
 
 const ADMIN_KEY = 'an-admin-key-that-is-long-enough-1234567890';
@@ -75,12 +79,16 @@ describe('Kaapy admin panel API', () => {
           { name: ScoreEvent.name, schema: ScoreEventSchema },
         ]),
         CustomerAppModelsModule,
+        ComplaintModelsModule,
+        KycModelsModule,
         CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [AdminController, AdminCreditController, CustomerCreditController, ShopWithdrawalsController],
       providers: [
+        KycGate,
         AdminService,
+        RecordDetailsService,
         CashOutService,
         PaymentsService,
         WithdrawalsService,

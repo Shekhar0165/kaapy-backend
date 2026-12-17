@@ -10,6 +10,7 @@ import {
 } from './admin.dto.js';
 import { AdminPaymentQueryDto } from '../payments/dto/payments.dto.js';
 import { AdminService } from './admin.service.js';
+import { RecordDetailsService } from '../history/record-details.service.js';
 
 /** Kaapy staff (admin panel): overview, shops, customers, transactions and account actions. */
 @ApiTags('kaapy admin')
@@ -17,7 +18,18 @@ import { AdminService } from './admin.service.js';
 @UseGuards(AdminKeyGuard)
 @Controller('admin')
 export class AdminController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    private readonly records: RecordDetailsService,
+  ) {}
+
+  @Get('records/:ref')
+  @ApiOperation({
+    summary: 'Any record (entry, online payment, withdrawal, cash-out) by its ref, with shopId/customerId/accountId for linking',
+  })
+  record(@Param('ref') ref: string) {
+    return this.records.details(ref, { kind: 'admin' });
+  }
 
   @Get('overview')
   @ApiOperation({ summary: 'Dashboard numbers: counts, money, credit, last 30 days, top shops, recent entries' })

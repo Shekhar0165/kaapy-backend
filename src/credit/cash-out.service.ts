@@ -14,6 +14,7 @@ import { DeviceToken, DeviceTokenDocument } from '../customer-app/schemas/device
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import { CreditCycleService } from '../score/credit-cycle.service.js';
 import { FirebaseService } from '../firebase/firebase.service.js';
+import { KycGate } from '../kyc/kyc.gate.js';
 import { Shop, ShopDocument } from '../shop/schemas/shop.schema.js';
 import { Transaction, TransactionDocument, TransactionType } from '../transaction/schemas/transaction.schema.js';
 import { creditOf, creditUsed } from './credit.js';
@@ -59,6 +60,7 @@ export class CashOutService {
     @InjectConnection() private readonly connection: Connection,
     private readonly firebase: FirebaseService,
     private readonly cycles: CreditCycleService,
+    private readonly kycGate: KycGate,
   ) {}
 
   // ---- Shop: payout details -------------------------------------------------------
@@ -236,6 +238,9 @@ export class CashOutService {
   // ---- Customer ---------------------------------------------------------------------
 
   async turnOnCredit(accountId: string): Promise<CustomerCreditDto> {
+    const already = await this.accountModel.exists({ _id: accountId, creditTermsAcceptedAt: { $ne: null } }).exec();
+    // Turning credit on needs a verified KYC (when KYC_REQUIRED); asking again once it's on is a no-op.
+    if (!already) await this.kycGate.assertVerified('customer', accountId);
     await this.accountModel
       .updateOne({ _id: accountId, creditTermsAcceptedAt: null }, { $set: { creditTermsAcceptedAt: new Date() } })
       .exec();
@@ -377,6 +382,7 @@ export class CashOutService {
       paidAt: item.paidAt ?? null,
       payBy: item.payBy,
       paymentReference: item.paymentReference ?? null,
+      ref: item.ref ?? null,
       status: item.status,
       upiId: item.upiId,
     };

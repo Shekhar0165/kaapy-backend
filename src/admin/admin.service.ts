@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { isValidObjectId, Model, Types, type PipelineStage, type QueryFilter } from 'mongoose';
 import { SessionService } from '../auth/session.service.js';
+import { normalizeRef } from '../common/ref.js';
 import type { AdminPaymentQueryDto } from '../payments/dto/payments.dto.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { BAND_RANGES, bandOf, SCORE_START } from '../score/score.rules.js';
@@ -329,6 +330,7 @@ export class AdminService {
         paidAt: item.paidAt ?? null,
         payBy: item.payBy,
         paymentReference: item.paymentReference ?? null,
+        ref: item.ref ?? null,
         shopId: shop.id as string,
         shopName: shop.shopName,
         status: item.status,
@@ -622,6 +624,7 @@ export class AdminService {
         { accountId: { $in: matches.map((account) => account._id) } },
         { razorpayPaymentId: query.search },
         { razorpayOrderId: query.search },
+        ...(normalizeRef(query.search) ? [{ ref: normalizeRef(query.search)! }] : []),
       ];
     }
     const [total, rows] = await Promise.all([
@@ -671,7 +674,23 @@ export class AdminService {
         .limit(2000)
         .lean()
         .exec();
-      match.customerId = { $in: khatas.map((khata) => khata._id) };
+      const byKhata: QueryFilter<TransactionDocument> = { customerId: { $in: khatas.map((khata) => khata._id) } };
+      // A ref (any case, dashes/spaces optional): that entry, or the entries an online payment or cash-out with that ref made.
+      const ref = normalizeRef(query.search);
+      if (ref) {
+        const [payment, cashOut] = await Promise.all([
+          this.paymentModel.findOne({ ref }).select('_id').lean().exec(),
+          this.cashOutModel.findOne({ ref }).select('_id').lean().exec(),
+        ]);
+        match.$or = [
+          byKhata,
+          { ref },
+          ...(payment ? [{ paymentId: payment._id }] : []),
+          ...(cashOut ? [{ cashOutId: cashOut._id }] : []),
+        ];
+      } else {
+        Object.assign(match, byKhata);
+      }
     }
     const totalsPipeline: PipelineStage[] = [
       { $match: match },
@@ -719,6 +738,7 @@ export class AdminService {
         customerPhone: khata?.phone ?? '',
         id: row.id as string,
         note: row.note ?? null,
+        ref: row.ref ?? null,
         shopId: row.shopId.toString(),
         shopName: shopNames.get(row.shopId.toString()) ?? '',
         type: row.type,

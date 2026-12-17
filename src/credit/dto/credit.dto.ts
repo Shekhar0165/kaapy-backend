@@ -39,6 +39,7 @@ export class CashOutPreviewDto {
 
 export class CashOutDto {
   @ApiProperty() id!: string;
+  @ApiProperty({ type: String, nullable: true, example: 'KP-7XK2-9M4Q', description: 'Short readable id' }) ref!: string | null;
   @ApiProperty() customerId!: string;
   @ApiProperty({ example: 'Ramesh Kumar' }) customerName!: string;
   @ApiProperty({ description: 'Paise' }) amount!: number;

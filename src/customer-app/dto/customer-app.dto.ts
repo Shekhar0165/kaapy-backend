@@ -313,6 +313,9 @@ export class KhataEntryDto {
   @ApiProperty()
   id!: string;
 
+  @ApiProperty({ type: String, nullable: true, example: 'KP-7XK2-9M4Q', description: 'Short readable id; details at GET /customer/history/items/:ref' })
+  ref!: string | null;
+
   @ApiProperty({ enum: TransactionType, description: "'gave': the shop gave you credit. 'got': you paid." })
   type!: TransactionType;
 

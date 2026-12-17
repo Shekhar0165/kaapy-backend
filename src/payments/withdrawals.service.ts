@@ -4,6 +4,7 @@ import { type Connection, isValidObjectId, Model, Types } from 'mongoose';
 import { settleShopUnsettled } from '../customer/customer-summary.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import { Shop, ShopBankDetails, ShopDocument } from '../shop/schemas/shop.schema.js';
+import { KycGate } from '../kyc/kyc.gate.js';
 import { BankCrypto } from './bank-crypto.js';
 import type { BankDetailsView, SaveBankDetailsDto, WithdrawalView } from './dto/payments.dto.js';
 import { codedError } from './errors.js';
@@ -33,6 +34,7 @@ export class WithdrawalsService {
     @InjectConnection() private readonly connection: Connection,
     private readonly crypto: BankCrypto,
     private readonly ifsc: IfscService,
+    private readonly kycGate: KycGate,
   ) {}
 
   lookupIfsc(code: string): Promise<IfscInfo> {
@@ -49,6 +51,7 @@ export class WithdrawalsService {
   async saveBank(shopId: string, dto: SaveBankDetailsDto): Promise<BankDetailsView> {
     this.crypto.assertConfigured();
     const shop = await this.findShop(shopId);
+    await this.kycGate.assertVerified('shop', shop._id);
     // The bank and branch come from the IFSC, never from the client.
     const info = await this.ifsc.lookup(dto.ifsc);
     const details: ShopBankDetails = {
@@ -96,6 +99,7 @@ export class WithdrawalsService {
     const shop = await this.findShop(shopId);
     const replay = await this.withdrawalModel.findOne({ clientRequestId, shopId: shop._id }).exec();
     if (replay) return { created: false, withdrawal: this.toView(replay) };
+    await this.kycGate.assertVerified('shop', shop._id);
     if (!shop.bankDetails) {
       throw codedError(HttpStatus.BAD_REQUEST, 'bank_details_required', 'Add your bank account before withdrawing');
     }
@@ -259,6 +263,7 @@ export class WithdrawalsService {
       paidAt: item.paidAt ?? null,
       payBy: item.payBy,
       paymentReference: item.paymentReference ?? null,
+      ref: item.ref ?? null,
       status: item.status,
     };
   }

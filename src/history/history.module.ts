@@ -4,6 +4,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { MongooseModule } from '@nestjs/mongoose';
 import { SessionModule } from '../auth/session.module.js';
 import { CashOut, CashOutSchema } from '../credit/schemas/cash-out.schema.js';
+import { ComplaintModelsModule } from '../complaints/complaint-models.module.js';
 import { CustomerAppModelsModule } from '../customer-app/customer-app-models.module.js';
 import { CustomerJwtAuthGuard } from '../customer-app/customer-jwt.guard.js';
 import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js';
@@ -14,6 +15,7 @@ import { Shop, ShopSchema } from '../shop/schemas/shop.schema.js';
 import { Transaction, TransactionSchema } from '../transaction/schemas/transaction.schema.js';
 import { CustomerHistoryController, ShopHistoryController } from './history.controller.js';
 import { HistoryService } from './history.service.js';
+import { RecordDetailsService } from './record-details.service.js';
 
 /** The History tabs of the shop and customer apps. */
 @Module({
@@ -21,6 +23,7 @@ import { HistoryService } from './history.service.js';
     ConfigModule,
     SessionModule,
     CustomerAppModelsModule,
+    ComplaintModelsModule,
     MongooseModule.forFeature([
       { name: Customer.name, schema: CustomerSchema },
       { name: Shop.name, schema: ShopSchema },
@@ -36,6 +39,7 @@ import { HistoryService } from './history.service.js';
     }),
   ],
   controllers: [ShopHistoryController, CustomerHistoryController],
-  providers: [HistoryService, JwtAuthGuard, CustomerJwtAuthGuard],
+  providers: [HistoryService, RecordDetailsService, JwtAuthGuard, CustomerJwtAuthGuard],
+  exports: [RecordDetailsService],
 })
 export class HistoryModule {}

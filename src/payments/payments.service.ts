@@ -275,6 +275,7 @@ export class PaymentsService {
       amount: payment.amount,
       createdAt: payment.createdAt,
       id: payment.id as string,
+      ref: payment.ref ?? null,
       orderId: payment.razorpayOrderId,
       paidAt: payment.paidAt ?? null,
       status: payment.status,

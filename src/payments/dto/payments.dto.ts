@@ -46,6 +46,8 @@ export type PaymentAllocationView = {
 
 export type PaymentView = {
   id: string;
+  /** Short readable id, e.g. KP-7XK2-9M4Q (null only on old records until the startup backfill). */
+  ref: string | null;
   orderId: string;
   amount: number;
   status: PaymentStatus;
@@ -122,6 +124,8 @@ export class CreateWithdrawalDto {
 
 export type WithdrawalView = {
   id: string;
+  /** Short readable id, e.g. WD-3H8K-QZ2M (null only on old records until the startup backfill). */
+  ref: string | null;
   amount: number;
   feesDeducted: number;
   netAmount: number;

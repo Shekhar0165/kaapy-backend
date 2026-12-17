@@ -95,6 +95,9 @@ export class TransactionResponseDto {
   @ApiProperty({ example: '6710c0ffee0000000000beef' })
   id!: string;
 
+  @ApiProperty({ type: String, nullable: true, example: 'KP-7XK2-9M4Q', description: 'Short readable id shown to people (null only on old entries until the startup backfill reaches them)' })
+  ref!: string | null;
+
   @ApiProperty({ example: '6710c0ffee0000000000abcd' })
   customerId!: string;
 

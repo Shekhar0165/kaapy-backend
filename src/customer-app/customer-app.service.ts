@@ -12,6 +12,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { timingSafeEqual } from 'node:crypto';
 import { isValidObjectId, Model, Types, type QueryFilter } from 'mongoose';
+import { isMasterOtp, masterOtp } from '../common/master-otp.js';
 import { normalizeIndianMobile } from '../customer/phone.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import { creditOf, creditUsed } from '../credit/credit.js';
@@ -126,6 +127,12 @@ export class CustomerAppService implements OnModuleInit {
   }
 
   onModuleInit(): void {
+    if (masterOtp()) {
+      this.logger.warn(
+        'MASTER_OTP is set: it is accepted for sign-up, forgot password and mobile numbers. ' +
+          'Remove it before real users use the app.',
+      );
+    }
     if (this.testOtp) {
       this.logger.warn(
         'CUSTOMER_PHONE_TEST_OTP is set: any customer mobile number can be confirmed with the test code, ' +
@@ -173,7 +180,7 @@ export class CustomerAppService implements OnModuleInit {
    * this is 503 phone_verification_unavailable, as when Firebase is off.
    */
   async startTestPhoneCode(accountId: string, dto: TestPhoneCodeDto): Promise<TestPhoneCodeSentDto> {
-    if (!this.testOtp) throw phoneUnavailable();
+    if (!this.testOtp && !masterOtp()) throw phoneUnavailable();
     const phone = normalizeIndianMobile(dto.phone);
     if (!phone) throw unsupportedPhone();
     await this.account(accountId);
@@ -184,15 +191,16 @@ export class CustomerAppService implements OnModuleInit {
 
   /** Test mode: confirms the number asked for in startTestPhoneCode with the fixed test code. */
   async confirmTestPhoneCode(accountId: string, dto: TestPhoneConfirmDto): Promise<CustomerProfileDto> {
-    if (!this.testOtp) throw phoneUnavailable();
+    if (!this.testOtp && !masterOtp()) throw phoneUnavailable();
     const phone = normalizeIndianMobile(dto.phone);
     if (!phone) throw unsupportedPhone();
     const pending = await this.redisService.get(testPhoneKeys.pending(accountId));
     if (pending !== phone) throw codeError('code_expired', 'This code has expired. Please ask for a new code.');
 
     const given = Buffer.from(dto.code);
-    const expected = Buffer.from(this.testOtp);
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+    const expected = this.testOtp ? Buffer.from(this.testOtp) : null;
+    const matchesTest = !!expected && given.length === expected.length && timingSafeEqual(given, expected);
+    if (!matchesTest && !isMasterOtp(dto.code)) {
       const wrong = await this.redisService.increment(testPhoneKeys.attempts(accountId), TEST_CODE_TTL);
       if (wrong >= MAX_TEST_CODE_ATTEMPTS) {
         await this.redisService.delete(testPhoneKeys.pending(accountId));
@@ -349,7 +357,7 @@ export class CustomerAppService implements OnModuleInit {
       .find(filter)
       .sort({ createdAt: -1, _id: -1 })
       .limit(limit + 1)
-      .select('type amount note balanceAfter createdAt')
+      .select('type amount note balanceAfter createdAt ref')
       .lean()
       .exec();
     const page = docs.slice(0, limit);
@@ -364,6 +372,7 @@ export class CustomerAppService implements OnModuleInit {
         createdAt: entry.createdAt,
         id: entry._id.toString(),
         note: showNotes ? (entry.note ?? null) : null,
+        ref: entry.ref ?? null,
         type: entry.type,
       })),
       khata: this.toKhata(customer, shop),

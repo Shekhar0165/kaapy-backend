@@ -20,6 +20,9 @@ import { ReportsModule } from './reports/reports.module.js';
 import { HealthController } from './health.controller.js';
 import { redisProvider } from './redis.provider.js';
 import { ShopModule } from './shop/shop.module.js';
+import { KycModule } from './kyc/kyc.module.js';
+import { RefBackfillModule } from './common/ref-backfill.js';
+import { ComplaintsModule } from './complaints/complaints.module.js';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -42,6 +45,8 @@ export function isObserveEnabled(): boolean {
         JWT_EXPIRES_IN: Joi.string().required(),
         // Testing only: a fixed code that confirms any customer mobile number without an SMS.
         CUSTOMER_PHONE_TEST_OTP: Joi.string().pattern(/^\d{6}$/).optional().allow(''),
+        // Testing only: one fixed code accepted for sign-up, forgot password and mobile numbers.
+        MASTER_OTP: Joi.string().pattern(/^\d{6}$/).optional().allow(''),
         // Kaapy staff routes (/admin/*): payouts, repayments. Unset: those routes 404.
         ADMIN_API_KEY: Joi.string().min(32).optional().allow(''),
         // Razorpay (customers paying online). Unset: online payments are off (503 payments_unavailable).
@@ -50,9 +55,18 @@ export function isObserveEnabled(): boolean {
         RAZORPAY_WEBHOOK_SECRET: Joi.string().optional().allow(''),
         // Encrypts shops' bank account numbers. Unset: bank details can't be saved (503).
         BANK_DETAILS_KEY: Joi.string().min(32).optional().allow(''),
+        // Aadhaar KYC. Without Cloudinary, Gemini and KYC_HASH_KEY, KYC can't be sent (503 kyc_unavailable).
+        CLOUDINARY_CLOUD_NAME: Joi.string().optional().allow(''),
+        CLOUDINARY_API_KEY: Joi.string().optional().allow(''),
+        CLOUDINARY_API_SECRET: Joi.string().optional().allow(''),
+        GEMINI_API_KEY: Joi.string().optional().allow(''),
+        GEMINI_MODEL: Joi.string().optional().allow(''),
+        KYC_HASH_KEY: Joi.string().min(32).optional().allow(''),
+        // true: withdrawals, bank details and Kaapy credit need a verified KYC.
+        KYC_REQUIRED: Joi.string().valid('true', 'false', '').optional(),
       }),
     }),
-    ...(process.env.NODE_ENV === 'test' ? [] : [AuthModule, ShopModule, CustomerModule, TransactionModule, ReportsModule, CustomerAppModule, KhataRequestModule, CreditModule, PaymentsModule, ScoreModule, HistoryModule, AdminModule]),
+    ...(process.env.NODE_ENV === 'test' ? [] : [AuthModule, ShopModule, CustomerModule, TransactionModule, ReportsModule, CustomerAppModule, KhataRequestModule, CreditModule, PaymentsModule, ScoreModule, HistoryModule, AdminModule, KycModule, RefBackfillModule, ComplaintsModule]),
     LoggerModule.forRoot({
       pinoHttp: {
         level: process.env.LOG_LEVEL ?? 'info',

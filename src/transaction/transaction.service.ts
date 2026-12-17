@@ -1,4 +1,4 @@
-import { receivedFromKaapyOf, shopDueOf } from '../customer/customer-summary.js';
+import { ensureDueWithinBalance, receivedFromKaapyOf, shopDueOf, trimUnsettledToBalance } from '../customer/customer-summary.js';
 import {
   BadRequestException,
   ConflictException,
@@ -327,6 +327,12 @@ export class TransactionService {
           ],
           { session },
         );
+        // The shop's Kaapy money moved: "due until withdrawn" can't be more than what's there to withdraw
+        // (cash that took money back out; or udhaar Kaapy paid while the shop owed Kaapy, which only paid that off).
+        if (toShopWallet > 0 || walletPaid > 0 || fromShopWallet > 0 || toWallet > 0) {
+          await trimUnsettledToBalance(this.customerModel, shop, session);
+        }
+
         if (toWallet > 0) {
           await this.transactionModel.create(
             [
@@ -396,6 +402,7 @@ export class TransactionService {
     query: ListTransactionsQueryDto,
   ): Promise<TransactionListResponseDto> {
     const shop = new Types.ObjectId(shopId);
+    await ensureDueWithinBalance(this.customerModel, shop);
     const customer = await this.findOwnCustomer(shop, this.customerObjectId(customerId));
     const limit = query.limit ?? DEFAULT_LIMIT;
 
@@ -463,6 +470,7 @@ export class TransactionService {
   private toResponse(doc: TransactionDocument): TransactionResponseDto {
     return {
       id: doc.id,
+      ref: doc.ref ?? null,
       customerId: doc.customerId.toString(),
       type: doc.type,
       amount: doc.amount,

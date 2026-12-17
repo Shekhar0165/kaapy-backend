@@ -17,7 +17,7 @@ import {
   ListCustomersQueryDto,
   UpdateCustomerDto,
 } from './dto/customer.dto.js';
-import { receivedFromKaapyOf, SHOP_DUE, shopDueOf, summarizeCustomerBalances } from './customer-summary.js';
+import { ensureDueWithinBalance, receivedFromKaapyOf, SHOP_DUE, shopDueOf, summarizeCustomerBalances } from './customer-summary.js';
 import { creditOf, creditUsed } from '../credit/credit.js';
 import { Customer, CustomerDocument } from './schemas/customer.schema.js';
 
@@ -41,6 +41,7 @@ export class CustomerService {
   ) {}
 
   async list(shopId: string, query: ListCustomersQueryDto): Promise<CustomerListResponseDto> {
+    await ensureDueWithinBalance(this.customerModel, new Types.ObjectId(shopId));
     const page = query.page ?? 1;
     const limit = query.limit ?? DEFAULT_LIMIT;
     const base = this.activeFilter(shopId);
@@ -79,6 +80,7 @@ export class CustomerService {
   }
 
   async get(shopId: string, id: string): Promise<CustomerResponseDto> {
+    if (isValidObjectId(shopId)) await ensureDueWithinBalance(this.customerModel, new Types.ObjectId(shopId));
     return this.respond(await this.findOwn(shopId, id));
   }
 

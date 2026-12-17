@@ -143,3 +143,53 @@ export async function summarizeCustomerBalances(
     .exec();
   return row ?? { totalDue: 0, totalAdvance: 0, customersWithDue: 0, totalCustomers: 0 };
 }
+
+/**
+ * How much of the udhaar counted as "due until withdrawn" (shopUnsettled +
+ * walletUnsettled, all khatas) is more than the shop can actually withdraw.
+ */
+async function unsettledExcess(customerModel: Model<CustomerDocument>, shopId: Types.ObjectId, session?: ClientSession) {
+  const shop = await customerModel.db
+    .collection<{ payoutBalance?: number }>('shops')
+    .findOne({ _id: shopId }, { projection: { payoutBalance: 1 }, ...(session ? { session } : {}) });
+  const withdrawable = Math.max(0, shop?.payoutBalance ?? 0);
+  const aggregate = customerModel.aggregate<{ total: number }>([
+    { $match: { shopId, $or: [{ shopUnsettled: { $gt: 0 } }, { walletUnsettled: { $gt: 0 } }] } },
+    {
+      $group: {
+        _id: null,
+        total: { $sum: { $add: [{ $ifNull: ['$shopUnsettled', 0] }, { $ifNull: ['$walletUnsettled', 0] }] } },
+      },
+    },
+  ]);
+  if (session) aggregate.session(session);
+  const [row] = await aggregate.exec();
+  return (row?.total ?? 0) - withdrawable;
+}
+
+/**
+ * Keeps "due until withdrawn" honest: udhaar paid into the shop's Kaapy wallet
+ * counts as due only while that money is still there to withdraw. When the
+ * shop's Kaapy money went down another way (cash taken for udhaar Kaapy had
+ * already paid, extra cash put into a customer's Kaapy wallet, so it may even
+ * owe Kaapy), the part that is gone stops counting as due, oldest khata first,
+ * exactly as if it had been withdrawn. Run inside the transaction that lowered
+ * the shop's Kaapy money.
+ */
+export async function trimUnsettledToBalance(
+  customerModel: Model<CustomerDocument>,
+  shopId: Types.ObjectId,
+  session: ClientSession,
+): Promise<void> {
+  const excess = await unsettledExcess(customerModel, shopId, session);
+  if (excess > 0) await settleShopUnsettled(customerModel, shopId, excess, session);
+}
+
+/**
+ * The same for a shop whose numbers drifted before this check existed: run
+ * before its totals are read. Costs two reads; writes only when something is off.
+ */
+export async function ensureDueWithinBalance(customerModel: Model<CustomerDocument>, shopId: Types.ObjectId): Promise<void> {
+  if ((await unsettledExcess(customerModel, shopId)) <= 0) return;
+  await customerModel.db.transaction((session) => trimUnsettledToBalance(customerModel, shopId, session));
+}

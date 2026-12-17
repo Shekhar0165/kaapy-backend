@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
+import { addRef } from '../../common/ref.js';
 
 export type PaymentDocument = HydratedDocument<Payment>;
 
@@ -41,6 +42,10 @@ export class PaymentAllocation {
  */
 @Schema({ timestamps: true, collection: 'payments' })
 export class Payment {
+  /** Short readable id shown to people (KP-7XK2-9M4Q); set on create, never changed. Missing only until the startup backfill. */
+  @Prop({ type: String, immutable: true })
+  ref?: string;
+
   @Prop({ type: SchemaTypes.ObjectId, ref: 'CustomerAccount', required: true, index: true })
   accountId!: Types.ObjectId;
 
@@ -67,4 +72,5 @@ export class Payment {
 }
 
 export const PaymentSchema = SchemaFactory.createForClass(Payment);
+addRef(PaymentSchema, 'KP');
 PaymentSchema.index({ accountId: 1, createdAt: -1 });

@@ -1,6 +1,7 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, Types } from 'mongoose';
 import { ENABLED_LANGUAGES, type LanguageCode } from '../../common/languages.js';
+import { addRef } from '../../common/ref.js';
 
 export type TransactionDocument = HydratedDocument<Transaction>;
 
@@ -111,6 +112,10 @@ export const EntryNotificationSchema = SchemaFactory.createForClass(EntryNotific
 // same database transaction that moves the balance, and never accepted from a client.
 @Schema({ versionKey: false })
 export class Transaction {
+  /** Short readable id shown to people (KP-7XK2-9M4Q); set on create, never changed. Missing only until the startup backfill. */
+  @Prop({ type: String, immutable: true })
+  ref?: string;
+
   @Prop({ type: Types.ObjectId, ref: 'Shop', required: true, index: true, immutable: true })
   shopId!: Types.ObjectId;
 
@@ -187,6 +192,7 @@ export class Transaction {
 }
 
 export const TransactionSchema = SchemaFactory.createForClass(Transaction);
+addRef(TransactionSchema, 'KP');
 
 // A retry or double tap with the same key can never create a second entry.
 TransactionSchema.index({ shopId: 1, clientRequestId: 1 }, { unique: true });

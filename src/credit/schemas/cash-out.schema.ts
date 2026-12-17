@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
+import { addRef } from '../../common/ref.js';
 
 export type CashOutDocument = HydratedDocument<CashOut>;
 
@@ -17,6 +18,10 @@ export const CASH_OUT_SLA_MS = 24 * 60 * 60 * 1000;
  */
 @Schema({ timestamps: true, collection: 'cash_outs' })
 export class CashOut {
+  /** Short readable id shown to people (KP-7XK2-9M4Q); set on create, never changed. Missing only until the startup backfill. */
+  @Prop({ type: String, immutable: true })
+  ref?: string;
+
   @Prop({ type: SchemaTypes.ObjectId, ref: 'Shop', required: true, index: true })
   shopId!: Types.ObjectId;
 
@@ -65,4 +70,5 @@ export class CashOut {
 }
 
 export const CashOutSchema = SchemaFactory.createForClass(CashOut);
+addRef(CashOutSchema, 'KP');
 CashOutSchema.index({ shopId: 1, createdAt: -1 });

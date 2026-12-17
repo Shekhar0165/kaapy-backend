@@ -14,6 +14,8 @@ import { AdminKeyGuard } from '../src/credit/admin-key.guard.js';
 import { CashOut, CashOutSchema } from '../src/credit/schemas/cash-out.schema.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { KycGate } from '../src/kyc/kyc.gate.js';
+import { KycModelsModule } from '../src/kyc/kyc-models.module.js';
 import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CreditCycleService } from '../src/score/credit-cycle.service.js';
 import { CreditCycle, CreditCycleDocument, LimitEvent, LimitEventDocument } from '../src/score/schemas/credit-cycle.schema.js';
@@ -90,6 +92,7 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
           { name: Withdrawal.name, schema: WithdrawalSchema },
         ]),
         CustomerAppModelsModule,
+        KycModelsModule,
         CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
@@ -101,6 +104,7 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
         TransactionController,
       ],
       providers: [
+        KycGate,
         PaymentsService,
         WithdrawalsService,
         RazorpayClient,
@@ -517,6 +521,45 @@ describe('Payments: Razorpay split, Kaapy wallet, bank details, withdrawals', ()
       expect(await shopBalance(shop.id)).toBe(3000);
       await http().post('/shops/me/withdrawals').set(shop.auth).send({ amount: 3000, clientRequestId: randomUUID() }).expect(201);
       expect(await shopView()).toEqual({ balance: 0, receivedFromKaapy: 0, shopDue: 0, totalDue: 0 });
+    });
+
+    it('due until withdrawn never counts money that is gone: cash taken for withdrawn Kaapy udhaar, then udhaar while owing Kaapy', async () => {
+      await newAccount();
+      const shop = await newShop();
+      await http().put('/shops/me/bank').set(shop.auth).send(bankDetails).expect(200);
+      const khata = await khataAt(shop.id, 0);
+      const entry = (type: 'gave' | 'got', amount: number) =>
+        http().post(`/customers/${khata.id}/transactions`).set(shop.auth).send({ amount, clientRequestId: randomUUID(), type }).expect(201);
+      const shopView = async () => {
+        const ledger = (await http().get(`/customers/${khata.id}/transactions`).set(shop.auth).expect(200)).body;
+        const summary = await summarizeCustomerBalances(customers, new Types.ObjectId(shop.id));
+        return { kaapyMoney: await shopBalance(shop.id), shopDue: ledger.shopDue, totalDue: summary.totalDue };
+      };
+
+      // ₹100 Kaapy-credit udhaar, withdrawn; then the shop also takes ₹100 cash for it: paid twice, owes Kaapy ₹100.
+      await entry('gave', 10000);
+      await http().post('/shops/me/withdrawals').set(shop.auth).send({ amount: 10000, clientRequestId: randomUUID() }).expect(201);
+      await entry('got', 10000);
+      expect(await shopView()).toEqual({ kaapyMoney: -10000, shopDue: 0, totalDue: 0 });
+
+      // ₹21 more udhaar: Kaapy pays it, but that only brings the debt to ₹79. Nothing to withdraw, so nothing "due".
+      await entry('gave', 2100);
+      expect(await shopView()).toEqual({ kaapyMoney: -7900, shopDue: 0, totalDue: 0 });
+    });
+
+    it('a shop whose due drifted above its Kaapy money is corrected when its khatas are read', async () => {
+      const shop = await newShop();
+      const khata = await khataAt(shop.id, 0);
+      await customers.updateOne({ _id: khata._id }, { $set: { walletUnsettled: 20000 } });
+      await shops.updateOne({ _id: shop.id }, { $set: { payoutBalance: -7900 } });
+
+      // Opening the khata (any shop read of its customers) runs the check first.
+      const ledger = (await http().get(`/customers/${khata.id}/transactions`).set(shop.auth).expect(200)).body;
+      expect(ledger.shopDue).toBe(0);
+      expect((await summarizeCustomerBalances(customers, new Types.ObjectId(shop.id))).totalDue).toBe(0);
+      expect((await customers.findById(khata._id).lean())?.walletUnsettled).toBe(0);
+      // Only the "due" count is corrected; the shop's Kaapy money is untouched.
+      expect(await shopBalance(shop.id)).toBe(-7900);
     });
 
     it('bank details: IFSC fills bank and branch; the number is stored encrypted, apps see the last 4', async () => {

@@ -12,6 +12,7 @@ import { OAuth2Client, TokenPayload } from 'google-auth-library';
 import { createHash, randomInt, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Model } from 'mongoose';
 import type { LanguageCode } from '../common/languages.js';
+import { isMasterOtp } from '../common/master-otp.js';
 import { normalizeEmail } from '../common/validation.js';
 import { RedisService } from '../redis/redis.service.js';
 import { Shop, ShopDocument, ShopProvider } from '../shop/schemas/shop.schema.js';
@@ -323,7 +324,9 @@ export class AuthService {
     }
 
     const expectedCode = await this.redisService.get(keys.code(gmail));
-    if (!shop || !expectedCode) {
+    // MASTER_OTP (testing) confirms any unverified sign-up, even after its code expired.
+    const master = isMasterOtp(dto.code);
+    if (!shop || (!expectedCode && !master)) {
       throw codedError(
         HttpStatus.BAD_REQUEST,
         'code_expired',
@@ -331,7 +334,7 @@ export class AuthService {
       );
     }
 
-    if (!sameCode(expectedCode, dto.code)) {
+    if (!master && !sameCode(expectedCode!, dto.code)) {
       const wrong = await this.redisService.increment(keys.codeAttempts(gmail), VERIFICATION_TTL);
       if (wrong >= MAX_CODE_ATTEMPTS) {
         await this.clearVerification(gmail);
@@ -493,7 +496,8 @@ export class AuthService {
     const expectedCode = await this.redisService.get(`auth:reset:${gmail}`);
     const shop = await this.shopModel.findOne({ gmail }).select('+passwordHash').exec();
 
-    if (!expectedCode || expectedCode !== dto.code || !shop) {
+    const codeOk = isMasterOtp(dto.code) || (!!expectedCode && expectedCode === dto.code);
+    if (!codeOk || !shop) {
       throw new UnauthorizedException('Invalid or expired reset code');
     }
 

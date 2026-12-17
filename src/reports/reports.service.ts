@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types, type QueryFilter } from 'mongoose';
-import { SHOP_DUE, summarizeCustomerBalances } from '../customer/customer-summary.js';
+import { ensureDueWithinBalance, SHOP_DUE, summarizeCustomerBalances } from '../customer/customer-summary.js';
 import { Customer, CustomerDocument } from '../customer/schemas/customer.schema.js';
 import {
   HIDDEN_FROM_SHOP,
@@ -28,6 +28,7 @@ export class ReportsService {
   async balance(shopId: string, period: ReportPeriod, now: Date = new Date()): Promise<BalanceReportDto> {
     const shop = new Types.ObjectId(shopId);
     const periodStart = istPeriodStart(period, now);
+    await ensureDueWithinBalance(this.customerModel, shop);
 
     const [summary, flows, topDebtors, recent] = await Promise.all([
       // Same function as the customers list summary.
@@ -95,7 +96,7 @@ export class ReportsService {
       .find({ shopId: shop, type: HIDDEN_FROM_SHOP })
       .sort({ createdAt: -1, _id: -1 })
       .limit(RECENT_ENTRIES)
-      .select('customerId type amount createdAt')
+      .select('customerId type amount createdAt ref')
       .lean()
       .exec();
 
@@ -114,6 +115,7 @@ export class ReportsService {
       customerId: entry.customerId.toString(),
       customerName: names.get(entry.customerId.toString()) ?? '',
       id: entry._id.toString(),
+      ref: entry.ref ?? null,
       type: entry.type,
     }));
   }

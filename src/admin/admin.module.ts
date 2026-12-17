@@ -10,6 +10,7 @@ import { Shop, ShopSchema } from '../shop/schemas/shop.schema.js';
 import { Transaction, TransactionSchema } from '../transaction/schemas/transaction.schema.js';
 import { PaymentsModule } from '../payments/payments.module.js';
 import { ScoreModule } from '../score/score.module.js';
+import { HistoryModule } from '../history/history.module.js';
 import { AdminController } from './admin.controller.js';
 import { AdminService } from './admin.service.js';
 
@@ -21,6 +22,7 @@ import { AdminService } from './admin.service.js';
     CustomerAppModelsModule,
     PaymentsModule,
     ScoreModule,
+    HistoryModule,
     MongooseModule.forFeature([
       { name: Customer.name, schema: CustomerSchema },
       { name: Shop.name, schema: ShopSchema },

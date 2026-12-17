@@ -19,6 +19,8 @@ import { CashOut, CashOutDocument, CashOutSchema } from '../src/credit/schemas/c
 import { Withdrawal, WithdrawalSchema } from '../src/payments/schemas/withdrawal.schema.js';
 import { KaapyDebt, KaapyDebtDocument } from '../src/credit/schemas/kaapy-debt.schema.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
+import { KycGate } from '../src/kyc/kyc.gate.js';
+import { KycModelsModule } from '../src/kyc/kyc-models.module.js';
 import { CreditCycleModule } from '../src/score/credit-cycle.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
@@ -74,6 +76,7 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
           { name: Withdrawal.name, schema: WithdrawalSchema },
         ]),
         CustomerAppModelsModule,
+        KycModelsModule,
         CreditCycleModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
@@ -84,6 +87,7 @@ describe('Kaapy credit: turn on, monthly interest, cash-out, Kaapy debt', () => 
         AdminCreditController,
       ],
       providers: [
+        KycGate,
         CustomerService,
         TransactionService,
         NotificationService,

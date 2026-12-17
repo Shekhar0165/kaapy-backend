@@ -30,6 +30,9 @@ export class RecentEntryDto {
   @ApiProperty({ example: '6710c0ffee0000000000beef' })
   id!: string;
 
+  @ApiProperty({ type: String, nullable: true, example: 'KP-7XK2-9M4Q', description: 'Short readable id' })
+  ref!: string | null;
+
   @ApiProperty({ example: '6710c0ffee0000000000abcd' })
   customerId!: string;
 

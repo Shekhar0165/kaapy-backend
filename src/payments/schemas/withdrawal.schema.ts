@@ -1,5 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
+import { addRef } from '../../common/ref.js';
 import { ShopBankDetails, ShopBankDetailsSchema } from '../../shop/schemas/shop.schema.js';
 
 export type WithdrawalDocument = HydratedDocument<Withdrawal>;
@@ -17,6 +18,10 @@ export const WITHDRAWAL_SLA_MS = 24 * 60 * 60 * 1000;
  */
 @Schema({ timestamps: true, collection: 'withdrawals' })
 export class Withdrawal {
+  /** Short readable id shown to people (WD-3H8K-QZ2M); set on create, never changed. Missing only until the startup backfill. */
+  @Prop({ type: String, immutable: true })
+  ref?: string;
+
   @Prop({ type: SchemaTypes.ObjectId, ref: 'Shop', required: true })
   shopId!: Types.ObjectId;
 
@@ -67,5 +72,6 @@ export class Withdrawal {
 }
 
 export const WithdrawalSchema = SchemaFactory.createForClass(Withdrawal);
+addRef(WithdrawalSchema, 'WD');
 WithdrawalSchema.index({ shopId: 1, clientRequestId: 1 }, { unique: true });
 WithdrawalSchema.index({ shopId: 1, createdAt: -1 });

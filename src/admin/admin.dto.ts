@@ -159,6 +159,7 @@ export type AdminCustomer = {
 
 export type AdminTransaction = {
   id: string;
+  ref: string | null;
   type: TransactionType;
   amount: number;
   note: string | null;

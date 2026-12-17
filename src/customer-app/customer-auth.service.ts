@@ -14,6 +14,7 @@ import { Model } from 'mongoose';
 import { EmailService } from '../auth/email.service.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import type { LanguageCode } from '../common/languages.js';
+import { isMasterOtp } from '../common/master-otp.js';
 import { RedisService } from '../redis/redis.service.js';
 import type { CustomerAccessTokenPayload } from './customer-jwt.guard.js';
 import {
@@ -374,6 +375,12 @@ export class CustomerAuthService implements OnModuleInit {
     ]);
     if (byEmail > MAX_VERIFY_REQUESTS_PER_WINDOW || byIp > MAX_VERIFY_REQUESTS_PER_WINDOW) {
       throw tooManyRequests();
+    }
+    if (isMasterOtp(given)) {
+      // MASTER_OTP (testing): accepted even after the emailed code expired.
+      await this.redisService.delete(keys.code(purpose, email));
+      await this.redisService.delete(keys.attempts(purpose, email));
+      return;
     }
     const expected = await this.redisService.get(keys.code(purpose, email));
     if (!expected) throw codeExpired();

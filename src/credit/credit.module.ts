@@ -4,6 +4,8 @@ import { JwtModule } from '@nestjs/jwt';
 import { MongooseModule } from '@nestjs/mongoose';
 import { SessionModule } from '../auth/session.module.js';
 import { CustomerAppModelsModule } from '../customer-app/customer-app-models.module.js';
+import { KycGate } from '../kyc/kyc.gate.js';
+import { KycModelsModule } from '../kyc/kyc-models.module.js';
 import { CustomerJwtAuthGuard } from '../customer-app/customer-jwt.guard.js';
 import { Customer, CustomerSchema } from '../customer/schemas/customer.schema.js';
 import { FirebaseModule } from '../firebase/firebase.module.js';
@@ -26,6 +28,7 @@ import { CashOut, CashOutSchema } from './schemas/cash-out.schema.js';
     FirebaseModule,
     CreditCycleModule,
     CustomerAppModelsModule,
+    KycModelsModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -42,6 +45,6 @@ import { CashOut, CashOutSchema } from './schemas/cash-out.schema.js';
     ]),
   ],
   controllers: [CustomerCreditController, AdminCreditController],
-  providers: [CashOutService, InterestService, AdminKeyGuard, JwtAuthGuard, CustomerJwtAuthGuard],
+  providers: [CashOutService, InterestService, KycGate, AdminKeyGuard, JwtAuthGuard, CustomerJwtAuthGuard],
 })
 export class CreditModule {}

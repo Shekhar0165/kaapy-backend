@@ -11,6 +11,7 @@ import request from 'supertest';
 import { SessionService } from '../src/auth/session.service.js';
 import { createValidationPipe } from '../src/common/validation.js';
 import { CashOut, CashOutDocument, CashOutSchema } from '../src/credit/schemas/cash-out.schema.js';
+import { ComplaintModelsModule } from '../src/complaints/complaint-models.module.js';
 import { CustomerAppModelsModule } from '../src/customer-app/customer-app-models.module.js';
 import { CustomerJwtAuthGuard } from '../src/customer-app/customer-jwt.guard.js';
 import { CustomerAccount, CustomerAccountDocument } from '../src/customer-app/schemas/customer-account.schema.js';
@@ -23,6 +24,7 @@ import { RedisService } from '../src/redis/redis.service.js';
 import { JwtAuthGuard } from '../src/shop/jwt-auth.guard.js';
 import { Shop, ShopDocument, ShopProvider, ShopSchema } from '../src/shop/schemas/shop.schema.js';
 import { Transaction, TransactionDocument, TransactionSchema, TransactionType } from '../src/transaction/schemas/transaction.schema.js';
+import { RecordDetailsService } from '../src/history/record-details.service.js';
 import { FakeRedisService, JWT_SECRET } from './support/test-app.js';
 
 const PHONE = '+919876511111';
@@ -54,11 +56,13 @@ describe('History tabs', () => {
           { name: Payment.name, schema: PaymentSchema },
         ]),
         CustomerAppModelsModule,
+        ComplaintModelsModule,
         JwtModule.register({ secret: JWT_SECRET }),
       ],
       controllers: [ShopHistoryController, CustomerHistoryController],
       providers: [
         HistoryService,
+        RecordDetailsService,
         SessionService,
         JwtAuthGuard,
         CustomerJwtAuthGuard,
